@@ -36,7 +36,10 @@ Linux x86_64 matters: `char` is signed there, and GCC's UBSan and LeakSanitizer 
 ## Architecture
 
 - `src/bdsort.h` — public API: `bds_options`, `bds_stats`, `bds_new` / `bds_add` / `bds_add_buffer` / `bds_write` / `bds_free`. Each `bds_add*` call is one complete input (a missing final delimiter is supplied). `bds_write` may be called once.
-- `src/bds.c` — the algorithm; all state lives in `struct bds_sorter` (no globals).
+- `src/bds.c` — the algorithm; no globals. State is split three ways, in preparation for multithreading:
+  - `config`: settings derived from `bds_options`, immutable after `bds_new`; each arena holds a copy (`a->cfg.pad`).
+  - `arena`: everything one thread needs to load or write a trie (node/bin pools, spill heap, memory account and share of the limit, buffers, stats, error). Arenas share nothing, so they need no locking. All algorithm functions take an `arena *a`.
+  - `bds_sorter`: owns the config and arenas (currently one, `main`) and implements the public API.
 - `src/mkqsort.c` — Bentley–Sedgewick multikey quicksort over NUL-terminated strings, unsigned byte order.
 - `src/main.c` — getopt_long CLI; opens the output only after all input is loaded so `-o` may name an input.
 - `bench/gendata.c` — synthetic data sets (random, genome, words, unique, url, records); `bench/bench.sh` compares with `sort` and verifies identical output.
