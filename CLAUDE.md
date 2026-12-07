@@ -4,39 +4,53 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-bdsort is a C99 benchmark harness around David B. Ring's **burst distribution sort** (bdsQ) for sorting large files of delimiter-terminated string keys. It also contains a burst-merge sort (bmsQ) and a wrapper that times the system `sort` command (gnu) for comparison. The original algorithm code is Ring's (2009); later commits are cleanup (removing hard-coded paths, fixing warnings).
+bdsort is a C11 implementation of David B. Ring's **burst distribution sort**: a cache-conscious external sort for large files of text lines whose output matches `LC_ALL=C sort` exactly. The user is not fluent in C; explain C-specific reasoning in plain terms when reporting changes.
 
-## Build
+The current code is a 2026 rewrite of David's 2009 research harness (original at commit `a33cad9`). The rewrite deliberately keeps his algorithm, data structures, and tuning heuristics; comments in `src/bds.c` name the original function each part corresponds to (e.g. `bdsBurst`, `bdsNuSBin`). Preserve that correspondence when refactoring.
 
-```sh
-make          # builds src/bdsort (top-level Makefile recurses into src/)
-make clean
-```
-
-Flags are `-std=c99 -Wall -Wextra`. The build currently emits `-Wempty-body` warnings in `bms.c`; these are pre-existing. Every object depends on `bdsort.h`, so header edits rebuild everything. There is no test suite; correctness is checked at runtime (see "Output" below).
-
-## Running
+## Commands
 
 ```sh
-src/bdsort id=<input_dir> [od=<output_dir>] [opt=value[,value...] ...]
+make                         # build/bdsort (gendata is built by test/bench)
+make test                    # unit tests + CLI tests
+make sanitize                # same tests with ASan + UBSan (build/sanitize)
+make bench                   # bdsort vs sort(1); env: SIZE, TYPES, MEMORY, DATA_DIR, BDSORT_OPTS, SORT_OPTS
+build/unit_tests NAME...     # run only the named unit tests (names as in RUN(...) in tests/unit_tests.c)
+make CC=gcc BUILD=build/gcc test   # alternate compiler / build dir
 ```
 
-- `id` is required. `od` defaults to `<id>.out` and is created if missing.
-- Input files are looked up by fixed names in `main.c` (`dst[]` × `ift[]`): `<id>/<dataset>.<dat|srt|rev>`, where datasets are `set1_dictcalls`, then (after an empty-string sentinel that stops the loop) `ran7`, `gen15`, etc. In practice only `set1_dictcalls` runs unless the `""` entry in `dst[]` is removed. `oi=0|1|2` picks the `dat`/`srt`/`rev` suffix.
-- `main()` hard-codes the algorithm: only `runSort(set, 2, i)` (bds) is active; gnu (0) and bms (1) calls are commented out.
-- Other options are registered with `setArg()` in `main()` and range-clamped by `loadArg()`: e.g. `lo`/`hi`/`sc`/`ls` (input-size series in MB: min, max, count, log-spaced), `nr` (repetitions; median time is reported), `wf=1` (keep the sorted output file), `cs` (cache size), `lk` (max key length / PAD), `xs` (I/O block size), `m0` (memory limit), `ns0`/`ns1` (segments).
-- `br()` in `say.c` blocks on `getchar()` after error messages, so a failing run may appear to hang waiting for input.
+Warnings are strict (`-Wall -Wextra -Wpedantic -Wshadow ...`); keep the build warning-free with both GCC and Clang.
+
+### Linux testing
+
+`.devcontainer/` has a Debian image with gcc, clang (+ `libclang-rt-dev` for sanitizers), gdb, valgrind. On this machine the Docker context points at a **remote** daemon (linux/x86_64), so `-v` bind mounts are empty. Stream the tree in instead:
+
+```sh
+docker build -t bdsort-dev .devcontainer
+tar --exclude=./build --exclude=./.git -cf - . | docker run --rm -i bdsort-dev \
+  bash -c 'mkdir /tmp/w && cd /tmp/w && tar -xf - && make CC=gcc BUILD=build/gcc test sanitize && make CC=clang BUILD=build/clang test sanitize'
+```
+
+Linux x86_64 matters: `char` is signed there, and GCC's UBSan and LeakSanitizer catch things Apple's toolchain does not.
 
 ## Architecture
 
-- **`bdsort.h`** defines *all* globals (not `extern` — they are defined in the header and shared via common symbols), constants, structs, and the timing/memory-accounting macros. Most state (sizes, limits, tallies, file paths) lives in these uppercase globals and is set up in `main()` before sorting.
-- **Instrumentation macros** are pervasive: `TADD`/`TGRO`/`TSRT`/`TREA`/... switch the current timing phase (`TMR`); `SMALLOC`/`SCALLOC`/`FREE` track bytes in `MEM`; counters like `NODES`, `VBINS`, `SBINS`, `SINKS`, `FBINS` track trie/bin objects. When allocating or freeing in the sort code, use these macros with matching sizes, otherwise `outlist()` reports false leaks.
-- **`bds.c`** — burst distribution sort. Keys are inserted into a byte-indexed trie (`ndp` nodes of `NCHARS` pointers). Leaf "bins" grow through size levels `Z[]` (PAD doubling up to IOSIZE); full bins either *burst* into a new trie node or spill to sinks / temporary files (`bdsNuSBin`, `bdsAddTFile`). Pointer-range checks (`FNODE..LNODE`, `FBIN..LBIN`) distinguish node, bin, and variable-bin pointers stored in the same slot. `bdsSrt` walks the trie and sorts bins with `mkqSort`.
-- **`bms.c`** — burst-merge variant: builds sorted runs per segment then merges them (`bmsMergeRuns`).
-- **`hsort.c`** — multikey quicksort (`mkqSort`) with insertion sort below `MKQCUT`, plus `gnuDo` (shells out to `sort`).
-- **`bfile.c`** — buffered file abstraction (`bfile`) with slack (`sl`) before/after the buffer so partial keys can be carried between reads; `nubfin` detects the key delimiter (`DELIM`) from the end of the input file; `bfsegs` splits input into segments.
-- **`say.c`** — tiny stdout printing helpers used for the tabular report.
+- `src/bdsort.h` — public API: `bds_options`, `bds_stats`, `bds_new` / `bds_add` / `bds_add_buffer` / `bds_write` / `bds_free`. Each `bds_add*` call is one complete input (a missing final delimiter is supplied). `bds_write` may be called once.
+- `src/bds.c` — the algorithm; all state lives in `struct bds_sorter` (no globals).
+- `src/mkqsort.c` — Bentley–Sedgewick multikey quicksort over NUL-terminated strings, unsigned byte order.
+- `src/main.c` — getopt_long CLI; opens the output only after all input is loaded so `-o` may name an input.
+- `bench/gendata.c` — synthetic data sets (random, genome, words, unique, url, records); `bench/bench.sh` compares with `sort` and verifies identical output.
 
-## Output
+Key invariants in `bds.c` that span several functions:
 
-`titles()` prints a column header and `outlist()` prints one row per run: key/byte counts, trie stats, median per-phase times in ms, and MB/s. It also prints `... leak` lines if any memory/object tally is nonzero, and `NBYTES-OBYTES`/`OBYTES-NBYTES` if input and output byte counts differ — these are the main correctness signals.
+- **Slot classification by address.** A trie slot holds NULL, a `node*` (from the contiguous node pool), a `bin*` (sink/file bin, from the contiguous bin pool), or otherwise a vbin *tail* pointer. `is_node`/`is_bin` decide by pool address range, so nodes and bins must only come from `node_new`/`bin_new`.
+- **Vbin header at the tail.** A vbin's slot points just past its last string, where a `vbin_hdr` (base, count, level) is stored with `memcpy` (unaligned). Every bin buffer has `pad` bytes of slack beyond its capacity for the overflowing string plus this header; `pad > max_key` and `pad >= 64`.
+- **Block ≥ pad².** Guarantees a child produced by bursting a largest-size bin never needs a level above `max_level`. `bds_new` enforces it.
+- **Two insertion modes** in `insert_keys`: loading (keys end in the delimiter, bins burst only at `max_level`, bucket limit `file_limit`) and reloading during output (strings end in NUL, burst at `burst_level`, limit `2*file_limit`). These mirror `bdsAddKeysD` / `bdsAddKeys`.
+- **Node pool headroom.** Bursting stops at `node_limit` (cache budget), but the pool has `pad + 1` extra nodes for sub-trie roots created while writing (depth is bounded by key length). Bins are bounded by `node_capacity * 255`.
+- **Memory accounting.** All variable allocations go through `mem_alloc`/`mem_free` with matching sizes; `reserve()` spills the sink bin with the most blocks (max-heap) when over `mem_limit` (soft limit). After `bds_write`, `stats.leaked_memory` must be 0; the unit tests assert this.
+- **Cleanup after errors.** The output walk clears a slot once its contents are written, and sets slots to sub-trie roots as they are built, so `free_subtree` from `walk_root`/`pending` releases exactly what is live.
+
+## Tests
+
+`tests/unit_tests.c` compares sorter output with a qsort reference and checks stats; tests force specific paths via small options (`small_options()`: 63-byte keys, 4 KiB blocks, tiny memory). When changing `bds.c`, run `make test sanitize` locally and the Linux matrix above. `tests/cli_test.sh` (POSIX sh) checks the binary against `LC_ALL=C sort`.
