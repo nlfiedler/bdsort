@@ -7,8 +7,6 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
-/* macOS hides _SC_NPROCESSORS_ONLN (an extension) without this. */
-#define _DARWIN_C_SOURCE
 
 #include <errno.h>
 #include <getopt.h>
@@ -16,17 +14,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <unistd.h>
 
 #include "bdsort.h"
+#include "platform.h"
 
 static const char *program = "bdsort";
 
 /* Like sort(1): one thread per processor, up to 8. */
 static int default_threads(void) {
-	long n = sysconf(_SC_NPROCESSORS_ONLN);
-	return n < 1 ? 1 : n > 8 ? 8 : (int)n;
+	int n = plat_cpu_count();
+	return n > 8 ? 8 : n;
 }
 
 static void usage(FILE *f) {
@@ -93,22 +90,6 @@ static int parse_int(const char *arg, int *out) {
 	}
 	*out = (int)v;
 	return 0;
-}
-
-/* Allow enough open files for the temporary bucket files. */
-static void raise_file_limit(void) {
-	struct rlimit rl;
-	if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-		rlim_t want = 4096;
-		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) {
-			want = rl.rlim_max;
-		}
-		if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= want) {
-			return;
-		}
-		rl.rlim_cur = want;
-		setrlimit(RLIMIT_NOFILE, &rl);
-	}
 }
 
 static void print_stats(const bds_stats *st) {
@@ -240,7 +221,10 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	raise_file_limit();
+	plat_raise_file_limit();
+	/* Keys are bytes: no newline translation on Windows. */
+	plat_binary_mode(stdin);
+	plat_binary_mode(stdout);
 	char err[256];
 	bds_sorter *sorter = bds_new(&opt, err, sizeof err);
 	if (sorter == NULL) {

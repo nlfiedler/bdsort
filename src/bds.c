@@ -36,24 +36,20 @@
  * memory limit can be enforced and leaks detected.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 200809L /* strdup */
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "bdsort.h"
 #include "mkqsort.h"
+#include "platform.h"
 
 typedef unsigned char uchar;
 
@@ -99,7 +95,8 @@ typedef struct bin {
 	size_t nblocks;      /* full blocks held; orders the spill heap */
 	size_t heap_index;   /* position in the spill heap, if in memory */
 	sink *head, *tail;   /* full blocks in memory, oldest first */
-	int fd;              /* temporary file, or -1 while in memory */
+	plat_file fd;        /* temporary file, or PLAT_NO_FILE (negative)
+	                        while in memory */
 } bin;
 
 enum phase {
@@ -193,7 +190,7 @@ typedef struct arena {
 
 	bds_stats st;
 	enum phase phase;
-	struct timespec mark;
+	uint64_t mark;       /* plat_nanotime of the last phase switch */
 	char err[256];
 } arena;
 
@@ -225,22 +222,19 @@ static int fail(arena *a, const char *fmt, ...) {
 
 /* strerror is not thread safe; this is. */
 static const char *errmsg(int e, char *buf, size_t n) {
-	if (strerror_r(e, buf, n) != 0) {
-		snprintf(buf, n, "error %d", e);
-	}
-	return buf;
+	return plat_strerror(e, buf, n);
 }
 
-static double elapsed(const struct timespec *a, const struct timespec *b) {
-	return (double)(b->tv_sec - a->tv_sec) + (double)(b->tv_nsec - a->tv_nsec) / 1e9;
+/* Seconds between two plat_nanotime readings. */
+static double elapsed(uint64_t a, uint64_t b) {
+	return (double)(b - a) / 1e9;
 }
 
 /* Charge the time since the last switch to the current phase, then switch. */
 static enum phase phase(arena *a, enum phase next) {
 	enum phase prev = a->phase;
-	struct timespec now;
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	double t = elapsed(&a->mark, &now);
+	uint64_t now = plat_nanotime();
+	double t = elapsed(a->mark, now);
 	switch (prev) {
 	case PH_READ: a->st.read_time += t; break;
 	case PH_INSERT: a->st.insert_time += t; break;
@@ -301,38 +295,21 @@ static void note_counts(arena *a) {
 	a->st.max_fbins = MAX(a->st.max_fbins, a->fbins);
 }
 
-static int write_all(arena *a, int fd, const uchar *p, size_t n) {
-	while (n > 0) {
-		ssize_t w = write(fd, p, n);
-		if (w < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			char eb[128];
-			return fail(a, "writing temporary file: %s", errmsg(errno, eb, sizeof eb));
-		}
-		p += w;
-		n -= (size_t)w;
+static int write_all(arena *a, plat_file fd, const uchar *p, size_t n) {
+	char eb[128];
+	if (plat_write(fd, p, n, eb, sizeof eb) < 0) {
+		return fail(a, "writing temporary file: %s", eb);
 	}
 	return 0;
 }
 
-static int temp_file(arena *a) {
-	size_t len = strlen(a->cfg.temp_dir) + 32;
-	char *path = malloc(len);
-	if (path == NULL) {
-		return fail(a, "out of memory");
-	}
-	snprintf(path, len, "%s/bdsort.XXXXXX", a->cfg.temp_dir);
-	int fd = mkstemp(path);
+/* A new temporary file, removed when closed; negative on error. */
+static plat_file temp_file(arena *a) {
+	char eb[128];
+	plat_file fd = plat_temp_file(a->cfg.temp_dir, eb, sizeof eb);
 	if (fd < 0) {
-		char eb[128];
-		fail(a, "creating temporary file in %s: %s", a->cfg.temp_dir,
-		     errmsg(errno, eb, sizeof eb));
-	} else {
-		unlink(path); /* removed automatically when closed */
+		fail(a, "creating temporary file in %s: %s", a->cfg.temp_dir, eb);
 	}
-	free(path);
 	return fd;
 }
 
@@ -379,7 +356,7 @@ static bin *bin_new(arena *a) {
 	}
 	bin *b = a->free_bins[a->bin_count++];
 	memset(b, 0, sizeof *b);
-	b->fd = -1;
+	b->fd = PLAT_NO_FILE;
 	return b;
 }
 
@@ -448,7 +425,7 @@ static void heap_remove(arena *a, bin *b) {
 /* Move a sink bin's full blocks to a new temporary file (bdsNuFBin). */
 static int spill(arena *a, bin *b) {
 	enum phase prev = phase(a, PH_TEMP_WRITE);
-	int fd = temp_file(a);
+	plat_file fd = temp_file(a);
 	if (fd < 0) {
 		return -1;
 	}
@@ -459,7 +436,7 @@ static int spill(arena *a, bin *b) {
 	for (sink *k = b->head, *next; k != NULL; k = next) {
 		next = k->next;
 		if (write_all(a, fd, k->buf, a->cfg.block) < 0) {
-			close(fd);
+			plat_close(fd);
 			return -1;
 		}
 		a->st.temp_bytes += a->cfg.block;
@@ -475,7 +452,7 @@ static int spill(arena *a, bin *b) {
 	uchar *buf = write_all(a, fd, b->buf, used) < 0 ? NULL
 	             : mem_alloc(a, a->cfg.fbuf + a->cfg.pad);
 	if (buf == NULL) {
-		close(fd);
+		plat_close(fd);
 		return -1;
 	}
 	a->st.temp_bytes += used;
@@ -628,7 +605,7 @@ static int over_limit(const arena *a, size_t need) {
 static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
 	enum phase prev = phase(a, PH_TEMP_WRITE);
 	size_t used = (size_t)(end - h->base);
-	int fd = temp_file(a);
+	plat_file fd = temp_file(a);
 	if (fd < 0) {
 		return NULL;
 	}
@@ -639,7 +616,7 @@ static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
 			mem_free(a, buf, a->cfg.fbuf + a->cfg.pad);
 			bin_free(a, b);
 		}
-		close(fd);
+		plat_close(fd);
 		return NULL;
 	}
 	a->st.temp_bytes += used;
@@ -949,24 +926,6 @@ static int reload_chunk(arena *a, node *rt, const uchar *r, size_t rlen,
 	return 0;
 }
 
-static ssize_t read_full(int fd, uchar *buf, size_t n) {
-	size_t got = 0;
-	while (got < n) {
-		ssize_t r = read(fd, buf + got, n - got);
-		if (r < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			return -1;
-		}
-		if (r == 0) {
-			break;
-		}
-		got += (size_t)r;
-	}
-	return (ssize_t)got;
-}
-
 /* Insert the strings of a sink or file bin, each preceded by r[0..rlen),
  * into the trie below rt, then release the bin (bdsAddSink and
  * bdsAddTFile).  Returns 0, or -1 with the bin still valid but partly used. */
@@ -997,17 +956,16 @@ static int load_bin(arena *a, node *rt, bin *b, const uchar *r, size_t rlen) {
 			return -1;
 		}
 		a->st.temp_bytes += (uint64_t)(b->ap - b->buf);
-		if (lseek(b->fd, 0, SEEK_SET) < 0) {
-			char eb[128];
-			fail(a, "rewinding temporary file: %s", errmsg(errno, eb, sizeof eb));
+		char eb[128];
+		if (plat_rewind(b->fd, eb, sizeof eb) < 0) {
+			fail(a, "rewinding temporary file: %s", eb);
 			return -1;
 		}
 		for (;;) {
 			phase(a, PH_TEMP_READ);
-			ssize_t n = read_full(b->fd, b->buf, a->cfg.fbuf);
+			ptrdiff_t n = plat_read(b->fd, b->buf, a->cfg.fbuf, eb, sizeof eb);
 			if (n < 0) {
-				char eb[128];
-				fail(a, "reading temporary file: %s", errmsg(errno, eb, sizeof eb));
+				fail(a, "reading temporary file: %s", eb);
 				return -1;
 			}
 			if (n == 0) {
@@ -1018,8 +976,8 @@ static int load_bin(arena *a, node *rt, bin *b, const uchar *r, size_t rlen) {
 				return -1;
 			}
 		}
-		close(b->fd);
-		b->fd = -1;
+		plat_close(b->fd);
+		b->fd = PLAT_NO_FILE;
 		a->fbins--;
 	}
 	if (clen != 0) {
@@ -1408,9 +1366,9 @@ static const char *config_init(config *c, const bds_options *opt) {
 	c->max_count = opt->cache_size / 2 / sizeof(uchar *);
 
 	size_t file_limit = (size_t)opt->max_temp_files;
-	struct rlimit rl;
-	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-		size_t avail = rl.rlim_cur > 64 ? (size_t)rl.rlim_cur - 64 : 8;
+	size_t open_limit = plat_file_limit();
+	if (open_limit != SIZE_MAX) {
+		size_t avail = open_limit > 64 ? open_limit - 64 : 8;
 		/* With threads, every loader and output worker has buckets of its
 		 * own, and loaders' file bins stay open while workers spill. */
 		if (opt->threads > 1) {
@@ -1454,11 +1412,12 @@ static const char *config_init(config *c, const bds_options *opt) {
 	c->bin_capacity = c->node_capacity * (NSLOTS - 1);
 
 	const char *dir = opt->temp_dir;
+	char dirbuf[512];
 	if (dir == NULL || dir[0] == '\0') {
 		dir = getenv("TMPDIR");
 	}
 	if (dir == NULL || dir[0] == '\0') {
-		dir = "/tmp";
+		dir = plat_temp_dir(dirbuf, sizeof dirbuf);
 	}
 	c->temp_dir = strdup(dir);
 	if (c->temp_dir == NULL) {
@@ -1485,7 +1444,7 @@ static void free_subtree(arena *a, node *nd) {
 			}
 			mem_free(a, b->buf, bin_buf_size(a, b));
 			if (b->fd >= 0) {
-				close(b->fd);
+				plat_close(b->fd);
 			}
 		} else {
 			vbin_hdr h;
@@ -1610,8 +1569,8 @@ enum { LOAD_OK, LOAD_NUL, LOAD_LONG, LOAD_OTHER };
 struct loadq {
 	/* mu guards everything here but `failed` and the loaders' arenas;
 	 * cv signals any change. */
-	pthread_mutex_t mu;
-	pthread_cond_t cv;
+	plat_mutex mu;
+	plat_cond cv;
 	chunk *head, *tail;  /* chunks waiting for a loader */
 	chunk *spare;        /* chunks not in use */
 	size_t nchunks;      /* chunks allocated */
@@ -1630,7 +1589,7 @@ struct loadq {
 	shared *sh;
 	/* Owned by the calling thread. */
 	arena *loaders[256];
-	pthread_t threads[256];
+	plat_thread threads[256];
 	size_t nloaders;
 	int stopped;         /* the loader threads have exited */
 	uchar *carry;        /* an incomplete key waiting for the next chunk */
@@ -1658,10 +1617,10 @@ static int check_chunk(const config *c, const uchar *p, const uchar *q, uint64_t
 static void *loader_main(void *arg) {
 	arena *a = arg;
 	loadq *q = a->lq;
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	for (;;) {
 		while (q->head == NULL && !q->closing) {
-			pthread_cond_wait(&q->cv, &q->mu);
+			plat_cond_wait(&q->cv, &q->mu);
 		}
 		chunk *ck = q->head;
 		if (ck == NULL) {
@@ -1673,7 +1632,7 @@ static void *loader_main(void *arg) {
 		}
 		int failed = atomic_load(&q->failed);
 		int skip = failed && ck->seq > q->err_seq;
-		pthread_mutex_unlock(&q->mu);
+		plat_mutex_unlock(&q->mu);
 
 		uint64_t n = 0;
 		int kind = LOAD_OK;
@@ -1695,7 +1654,7 @@ static void *loader_main(void *arg) {
 			a->st.keys += n;
 		}
 
-		pthread_mutex_lock(&q->mu);
+		plat_mutex_lock(&q->mu);
 		q->counts[ck->seq] = n;
 		if (kind != LOAD_OK && (!atomic_load(&q->failed) || ck->seq < q->err_seq)) {
 			q->err_seq = ck->seq;
@@ -1707,17 +1666,17 @@ static void *loader_main(void *arg) {
 		ck->next = q->spare;
 		q->spare = ck;
 		q->outstanding--;
-		pthread_cond_broadcast(&q->cv);
+		plat_cond_broadcast(&q->cv);
 	}
-	pthread_mutex_unlock(&q->mu);
+	plat_mutex_unlock(&q->mu);
 	return NULL;
 }
 
 /* A free chunk, waiting for one if all are in use; NULL if out of memory. */
 static chunk *chunk_get(loadq *q) {
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	while (q->spare == NULL && q->nchunks >= q->max_chunks) {
-		pthread_cond_wait(&q->cv, &q->mu);
+		plat_cond_wait(&q->cv, &q->mu);
 	}
 	chunk *ck = q->spare;
 	if (ck != NULL) {
@@ -1725,12 +1684,12 @@ static chunk *chunk_get(loadq *q) {
 	} else {
 		q->nchunks++;
 	}
-	pthread_mutex_unlock(&q->mu);
+	plat_mutex_unlock(&q->mu);
 	if (ck == NULL) {
 		if ((ck = malloc(q->chunk_bytes)) == NULL) {
-			pthread_mutex_lock(&q->mu);
+			plat_mutex_lock(&q->mu);
 			q->nchunks--;
-			pthread_mutex_unlock(&q->mu);
+			plat_mutex_unlock(&q->mu);
 			return NULL;
 		}
 		sh_add(q->sh, q->chunk_bytes);
@@ -1739,23 +1698,23 @@ static chunk *chunk_get(loadq *q) {
 }
 
 static void chunk_unget(loadq *q, chunk *ck) {
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	ck->next = q->spare;
 	q->spare = ck;
-	pthread_cond_broadcast(&q->cv);
-	pthread_mutex_unlock(&q->mu);
+	plat_cond_broadcast(&q->cv);
+	plat_mutex_unlock(&q->mu);
 }
 
 /* Queue a chunk for the loaders. */
 static int chunk_put(loadq *q, chunk *ck) {
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	if (q->next_seq == q->counts_cap) {
 		size_t cap = q->counts_cap ? 2 * q->counts_cap : 1024;
 		uint64_t *counts = realloc(q->counts, cap * sizeof *counts);
 		if (counts == NULL) {
 			ck->next = q->spare;
 			q->spare = ck;
-			pthread_mutex_unlock(&q->mu);
+			plat_mutex_unlock(&q->mu);
 			return -1;
 		}
 		q->counts = counts;
@@ -1770,8 +1729,8 @@ static int chunk_put(loadq *q, chunk *ck) {
 	}
 	q->tail = ck;
 	q->outstanding++;
-	pthread_cond_broadcast(&q->cv);
-	pthread_mutex_unlock(&q->mu);
+	plat_cond_broadcast(&q->cv);
+	plat_mutex_unlock(&q->mu);
 	return 0;
 }
 
@@ -1780,12 +1739,12 @@ static void load_stop(loadq *q) {
 	if (q->stopped) {
 		return;
 	}
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	q->closing = 1;
-	pthread_cond_broadcast(&q->cv);
-	pthread_mutex_unlock(&q->mu);
+	plat_cond_broadcast(&q->cv);
+	plat_mutex_unlock(&q->mu);
 	for (size_t i = 0; i < q->nloaders; i++) {
-		pthread_join(q->threads[i], NULL);
+		plat_thread_join(&q->threads[i]);
 	}
 	q->stopped = 1;
 	for (chunk *ck = q->spare, *next; ck != NULL; ck = next) {
@@ -1805,8 +1764,8 @@ static void load_free(loadq *q) {
 	for (size_t i = 0; i < q->nloaders; i++) {
 		arena_free(q->loaders[i]);
 	}
-	pthread_cond_destroy(&q->cv);
-	pthread_mutex_destroy(&q->mu);
+	plat_cond_destroy(&q->cv);
+	plat_mutex_destroy(&q->mu);
 	free(q->counts);
 	free(q->carry);
 	free(q);
@@ -1818,8 +1777,8 @@ static loadq *load_start(const config *cfg, shared *sh) {
 	if (q == NULL) {
 		return NULL;
 	}
-	pthread_mutex_init(&q->mu, NULL);
-	pthread_cond_init(&q->cv, NULL);
+	plat_mutex_init(&q->mu);
+	plat_cond_init(&q->cv);
 	atomic_init(&q->failed, 0);
 	q->sh = sh;
 	q->chunk_bytes = sizeof(chunk) + cfg->pad + cfg->block + 1;
@@ -1836,7 +1795,7 @@ static loadq *load_start(const config *cfg, shared *sh) {
 			break;
 		}
 		a->lq = q;
-		if (pthread_create(&q->threads[q->nloaders], NULL, loader_main, a) != 0) {
+		if (plat_thread_create(&q->threads[q->nloaders], loader_main, a) != 0) {
 			arena_free(a);
 			break;
 		}
@@ -1879,8 +1838,8 @@ static int par_add(bds_sorter *s, FILE *in, const uchar *data, size_t len) {
 	loadq *q = s->lq;
 	arena *m = s->main;
 	const config *c = &s->cfg;
-	struct timespec t0, t1, t2;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
+	uint64_t t0, t1, t2;
+	t0 = plat_nanotime();
 	char problem[256] = "";
 	int stop = 0;
 	while (!stop && !atomic_load(&q->failed)) {
@@ -1891,7 +1850,7 @@ static int par_add(bds_sorter *s, FILE *in, const uchar *data, size_t len) {
 		}
 		uchar *base = ck->buf + c->pad;
 		memcpy(base - q->carry_len, q->carry, q->carry_len);
-		clock_gettime(CLOCK_MONOTONIC, &t1);
+		t1 = plat_nanotime();
 		size_t n;
 		if (in != NULL) {
 			n = fread(base, 1, c->block, in);
@@ -1903,8 +1862,8 @@ static int par_add(bds_sorter *s, FILE *in, const uchar *data, size_t len) {
 				len -= n;
 			}
 		}
-		clock_gettime(CLOCK_MONOTONIC, &t2);
-		m->st.read_time += elapsed(&t1, &t2);
+		t2 = plat_nanotime();
+		m->st.read_time += elapsed(t1, t2);
 		if (n == 0) {
 			chunk_unget(q, ck);
 			break;
@@ -1954,13 +1913,13 @@ static int par_add(bds_sorter *s, FILE *in, const uchar *data, size_t len) {
 	}
 
 	/* Wait until every chunk is loaded. */
-	pthread_mutex_lock(&q->mu);
+	plat_mutex_lock(&q->mu);
 	while (q->outstanding > 0) {
-		pthread_cond_wait(&q->cv, &q->mu);
+		plat_cond_wait(&q->cv, &q->mu);
 	}
-	pthread_mutex_unlock(&q->mu);
-	clock_gettime(CLOCK_MONOTONIC, &t2);
-	m->st.total_time += elapsed(&t0, &t2);
+	plat_mutex_unlock(&q->mu);
+	t2 = plat_nanotime();
+	m->st.total_time += elapsed(t0, t2);
 
 	if (atomic_load(&q->failed)) {
 		load_error(q, c->max_key, s->err, sizeof s->err);
@@ -2053,8 +2012,8 @@ struct par {
 	/* mu guards next_task, head, reserved, the spare blocks, err, and each
 	 * task's queue and done flag; cv signals a change to any of them, or
 	 * that memory was released. */
-	pthread_mutex_t mu;
-	pthread_cond_t cv;
+	plat_mutex mu;
+	plat_cond cv;
 	task *tasks;         /* their items and needs are read-only */
 	size_t ntasks;
 	size_t next_task;    /* next task to hand out */
@@ -2079,13 +2038,13 @@ struct par {
 };
 
 static void par_fail(par *p, const char *msg) {
-	pthread_mutex_lock(&p->mu);
+	plat_mutex_lock(&p->mu);
 	if (!atomic_load(&p->failed)) {
 		snprintf(p->err, sizeof p->err, "%s", msg);
 		atomic_store(&p->failed, 1);
 	}
-	pthread_cond_broadcast(&p->cv);
-	pthread_mutex_unlock(&p->mu);
+	plat_cond_broadcast(&p->cv);
+	plat_mutex_unlock(&p->mu);
 }
 
 /* Output blocks are charged to the shared memory count only, because the
@@ -2101,7 +2060,7 @@ static void oblock_free(shared *sh, par *p, oblock *b) {
  */
 static int queue_output(arena *a, int refill) {
 	par *p = a->par;
-	pthread_mutex_lock(&p->mu);
+	plat_mutex_lock(&p->mu);
 	if (a->olen > 0) {
 		oblock *b = a->cur;
 		task *t = &p->tasks[a->task];
@@ -2116,14 +2075,14 @@ static int queue_output(arena *a, int refill) {
 		a->cur = NULL;
 		a->obuf = NULL;
 		a->olen = 0;
-		pthread_cond_broadcast(&p->cv);
+		plat_cond_broadcast(&p->cv);
 	}
 	if (refill && a->cur == NULL && p->spare != NULL) {
 		a->cur = p->spare;
 		p->spare = a->cur->next;
 		p->nspare--;
 	}
-	pthread_mutex_unlock(&p->mu);
+	plat_mutex_unlock(&p->mu);
 	if (refill && a->cur == NULL) {
 		if ((a->cur = malloc(p->block_bytes)) == NULL) {
 			return fail(a, "out of memory");
@@ -2145,14 +2104,14 @@ static int queue_output(arena *a, int refill) {
  */
 static int await_memory(arena *a, size_t need) {
 	par *p = a->par;
-	pthread_mutex_lock(&p->mu);
+	plat_mutex_lock(&p->mu);
 	while (!atomic_load(&p->failed) && a->task != p->head &&
 	       atomic_load_explicit(&a->sh->mem, memory_order_relaxed) + p->reserved +
 	               need > a->cfg.mem_limit) {
-		pthread_cond_wait(&p->cv, &p->mu);
+		plat_cond_wait(&p->cv, &p->mu);
 	}
 	p->reserved += need;
-	pthread_mutex_unlock(&p->mu);
+	plat_mutex_unlock(&p->mu);
 	return atomic_load(&p->failed) ? -1 : 0;
 }
 
@@ -2544,11 +2503,11 @@ static int run_task(arena *a, task *t) {
 	if (queue_output(a, 0) < 0) {
 		return -1;
 	}
-	pthread_mutex_lock(&p->mu);
+	plat_mutex_lock(&p->mu);
 	t->done = 1;
 	p->reserved -= t->need;
-	pthread_cond_broadcast(&p->cv);
-	pthread_mutex_unlock(&p->mu);
+	plat_cond_broadcast(&p->cv);
+	plat_mutex_unlock(&p->mu);
 	return 0;
 }
 
@@ -2556,13 +2515,13 @@ static void *worker_main(void *arg) {
 	arena *a = arg;
 	par *p = a->par;
 	for (;;) {
-		pthread_mutex_lock(&p->mu);
+		plat_mutex_lock(&p->mu);
 		size_t t = p->next_task;
 		int stop = t >= p->ntasks || atomic_load(&p->failed);
 		if (!stop) {
 			p->next_task++;
 		}
-		pthread_mutex_unlock(&p->mu);
+		plat_mutex_unlock(&p->mu);
 		if (stop) {
 			break;
 		}
@@ -2581,14 +2540,14 @@ static void *worker_main(void *arg) {
 static void write_tasks(arena *a, par *p, FILE *out) {
 	for (size_t t = 0; t < p->ntasks; t++) {
 		task *tk = &p->tasks[t];
-		pthread_mutex_lock(&p->mu);
+		plat_mutex_lock(&p->mu);
 		p->head = t;
-		pthread_cond_broadcast(&p->cv);
-		pthread_mutex_unlock(&p->mu);
+		plat_cond_broadcast(&p->cv);
+		plat_mutex_unlock(&p->mu);
 		for (;;) {
-			pthread_mutex_lock(&p->mu);
+			plat_mutex_lock(&p->mu);
 			while (tk->head == NULL && !tk->done && !atomic_load(&p->failed)) {
-				pthread_cond_wait(&p->cv, &p->mu);
+				plat_cond_wait(&p->cv, &p->mu);
 			}
 			oblock *b = atomic_load(&p->failed) ? NULL : tk->head;
 			if (b != NULL) {
@@ -2597,7 +2556,7 @@ static void write_tasks(arena *a, par *p, FILE *out) {
 					tk->tail = NULL;
 				}
 			}
-			pthread_mutex_unlock(&p->mu);
+			plat_mutex_unlock(&p->mu);
 			if (b == NULL) {
 				break;
 			}
@@ -2612,7 +2571,7 @@ static void write_tasks(arena *a, par *p, FILE *out) {
 				return;
 			}
 			a->st.bytes_out += b->len;
-			pthread_mutex_lock(&p->mu);
+			plat_mutex_lock(&p->mu);
 			if (p->nspare < p->max_spare) {
 				b->next = p->spare;
 				p->spare = b;
@@ -2620,8 +2579,8 @@ static void write_tasks(arena *a, par *p, FILE *out) {
 				b = NULL;
 			}
 			/* Memory was released, or a block can be reused. */
-			pthread_cond_broadcast(&p->cv);
-			pthread_mutex_unlock(&p->mu);
+			plat_cond_broadcast(&p->cv);
+			plat_mutex_unlock(&p->mu);
 			if (b != NULL) {
 				oblock_free(a->sh, p, b);
 			}
@@ -2648,7 +2607,7 @@ static void release_source(shared *sh, source *s) {
 			free(k);
 		}
 		if (b->fd >= 0) {
-			close(b->fd);
+			plat_close(b->fd);
 		}
 		free(b->buf);
 		sh_sub(sh, s->mem);
@@ -2742,9 +2701,9 @@ static void free_plan(arena *a, par *p, const plan_sizes *z) {
  * goes in the main arena. */
 static int parallel_write(bds_sorter *s, arena **ar, size_t n, FILE *out) {
 	arena *a = s->main;
-	struct timespec start, end;
+	uint64_t start, end;
 	phase(a, PH_NONE);
-	clock_gettime(CLOCK_MONOTONIC, &start);
+	start = plat_nanotime();
 
 	par p;
 	memset(&p, 0, sizeof p);
@@ -2760,17 +2719,17 @@ static int parallel_write(bds_sorter *s, arena **ar, size_t n, FILE *out) {
 	}
 	p.max_spare = 2 * nworkers;
 	arena *workers[256] = {NULL};
-	pthread_t threads[256];
+	plat_thread threads[256];
 	size_t started = 0;
-	pthread_mutex_init(&p.mu, NULL);
-	pthread_cond_init(&p.cv, NULL);
+	plat_mutex_init(&p.mu);
+	plat_cond_init(&p.cv);
 	for (size_t i = 0; i < nworkers; i++) {
 		workers[i] = arena_new(&a->cfg, a->sh, ARENA_IBUF);
 		if (workers[i] == NULL) {
 			break;
 		}
 		workers[i]->par = &p;
-		if (pthread_create(&threads[i], NULL, worker_main, workers[i]) != 0) {
+		if (plat_thread_create(&threads[i], worker_main, workers[i]) != 0) {
 			break;
 		}
 		started++;
@@ -2785,10 +2744,10 @@ static int parallel_write(bds_sorter *s, arena **ar, size_t n, FILE *out) {
 		par_fail(&p, msg);
 	}
 	for (size_t i = 0; i < started; i++) {
-		pthread_join(threads[i], NULL);
+		plat_thread_join(&threads[i]);
 	}
-	pthread_cond_destroy(&p.cv);
-	pthread_mutex_destroy(&p.mu);
+	plat_cond_destroy(&p.cv);
+	plat_mutex_destroy(&p.mu);
 
 	/* Everything is single-threaded again: release what is left. */
 	for (size_t t = 0; t < p.ntasks; t++) {
@@ -2839,8 +2798,8 @@ static int parallel_write(bds_sorter *s, arena **ar, size_t n, FILE *out) {
 	st->temp_write_time += ws.temp_write_time;
 	st->temp_read_time += ws.temp_read_time;
 	st->threads = (int)started;
-	clock_gettime(CLOCK_MONOTONIC, &end);
-	st->total_time += elapsed(&start, &end);
+	end = plat_nanotime();
+	st->total_time += elapsed(start, end);
 	if (status == 0) {
 		for (size_t i = 0; i < n; i++) {
 			if (ar[i] != a) {

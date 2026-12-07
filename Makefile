@@ -16,9 +16,9 @@ TSAN = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
 # Build output; override to keep several builds side by side.
 BUILD ?= build
 
-LIB_SRC = src/bds.c src/mkqsort.c
+LIB_SRC = src/bds.c src/mkqsort.c src/platform_posix.c
 LIB_OBJ = $(LIB_SRC:src/%.c=$(BUILD)/%.o)
-HEADERS = src/bdsort.h src/mkqsort.h
+HEADERS = src/bdsort.h src/mkqsort.h src/platform.h
 
 .PHONY: all test unit-test cli-test sanitize tsan bench clean
 
