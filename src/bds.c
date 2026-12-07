@@ -122,6 +122,7 @@ typedef struct config {
 	size_t file_limit;   /* bucket limit (TFLIM in the original) */
 	size_t fbuf;         /* capacity of a file bin's buffer */
 	size_t mem_limit;    /* memory limit for the whole sorter */
+	size_t max_files;    /* open temporary files, all threads together */
 	size_t node_limit;   /* bursting stops at this many nodes */
 	size_t node_capacity;
 	size_t bin_capacity;
@@ -134,6 +135,7 @@ typedef struct config {
 typedef struct shared {
 	atomic_size_t mem;
 	atomic_size_t peak;
+	atomic_size_t files; /* temporary files open, at most cfg.max_files */
 } shared;
 
 typedef struct par par;
@@ -303,14 +305,33 @@ static int write_all(arena *a, plat_file fd, const uchar *p, size_t n) {
 	return 0;
 }
 
-/* A new temporary file, removed when closed; negative on error. */
-static plat_file temp_file(arena *a) {
+/*
+ * A new temporary file, removed when closed, in *fd.  Returns 1, or 0 if
+ * all the open files the limit allows are taken (by any thread), or -1 on
+ * error.  Close it with temp_close.
+ */
+static int temp_file(arena *a, plat_file *fd) {
+	size_t n = atomic_load_explicit(&a->sh->files, memory_order_relaxed);
+	do {
+		if (n >= a->cfg.max_files) {
+			return 0;
+		}
+	} while (!atomic_compare_exchange_weak_explicit(&a->sh->files, &n, n + 1,
+	                                                memory_order_relaxed,
+	                                                memory_order_relaxed));
 	char eb[128];
-	plat_file fd = plat_temp_file(a->cfg.temp_dir, eb, sizeof eb);
-	if (fd < 0) {
+	*fd = plat_temp_file(a->cfg.temp_dir, eb, sizeof eb);
+	if (*fd < 0) {
+		atomic_fetch_sub_explicit(&a->sh->files, 1, memory_order_relaxed);
 		fail(a, "creating temporary file in %s: %s", a->cfg.temp_dir, eb);
+		return -1;
 	}
-	return fd;
+	return 1;
+}
+
+static void temp_close(shared *sh, plat_file fd) {
+	plat_close(fd);
+	atomic_fetch_sub_explicit(&sh->files, 1, memory_order_relaxed);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -422,13 +443,15 @@ static void heap_remove(arena *a, bin *b) {
 /* Sink bins and file bins                                                */
 /* ---------------------------------------------------------------------- */
 
-/* Move a sink bin's full blocks to a new temporary file (bdsNuFBin). */
+/* Move a sink bin's full blocks to a new temporary file (bdsNuFBin).
+ * Returns 0, or 1 if no more files may be opened, or -1 on error. */
 static int spill(arena *a, bin *b) {
-	enum phase prev = phase(a, PH_TEMP_WRITE);
-	plat_file fd = temp_file(a);
-	if (fd < 0) {
-		return -1;
+	plat_file fd;
+	int r = temp_file(a, &fd);
+	if (r <= 0) {
+		return r < 0 ? -1 : 1;
 	}
+	enum phase prev = phase(a, PH_TEMP_WRITE);
 	heap_remove(a, b);
 	a->sbins--;
 	a->fbins++;
@@ -436,7 +459,7 @@ static int spill(arena *a, bin *b) {
 	for (sink *k = b->head, *next; k != NULL; k = next) {
 		next = k->next;
 		if (write_all(a, fd, k->buf, a->cfg.block) < 0) {
-			plat_close(fd);
+			temp_close(a->sh, fd);
 			return -1;
 		}
 		a->st.temp_bytes += a->cfg.block;
@@ -452,7 +475,7 @@ static int spill(arena *a, bin *b) {
 	uchar *buf = write_all(a, fd, b->buf, used) < 0 ? NULL
 	             : mem_alloc(a, a->cfg.fbuf + a->cfg.pad);
 	if (buf == NULL) {
-		plat_close(fd);
+		temp_close(a->sh, fd);
 		return -1;
 	}
 	a->st.temp_bytes += used;
@@ -474,8 +497,10 @@ static int reserve(arena *a, size_t need) {
 	while (atomic_load_explicit(&a->sh->mem, memory_order_relaxed) + need >
 	           a->cfg.mem_limit &&
 	       a->heap_len > 0) {
-		if (spill(a, a->heap[0]) < 0) {
-			return -1;
+		int r = spill(a, a->heap[0]);
+		if (r != 0) {
+			/* Out of files, memory stays over the (soft) limit. */
+			return r < 0 ? -1 : 0;
 		}
 	}
 	return 0;
@@ -598,17 +623,18 @@ static int over_limit(const arena *a, size_t need) {
 
 /*
  * Write the strings [h->base, end) of a full vbin to a new temporary file
- * and return a file bin for them, freeing the vbin.  Used when the vbin
- * should grow but memory is short.  Returns NULL on error, with the vbin
- * still valid.
+ * and make *out a file bin for them, freeing the vbin.  Used when the vbin
+ * should grow but memory is short.  Returns 1, or 0 if no more files may
+ * be opened, or -1 on error; the vbin stays valid unless it returns 1.
  */
-static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
-	enum phase prev = phase(a, PH_TEMP_WRITE);
+static int vbin_spill(arena *a, const vbin_hdr *h, uchar *end, bin **out) {
 	size_t used = (size_t)(end - h->base);
-	plat_file fd = temp_file(a);
-	if (fd < 0) {
-		return NULL;
+	plat_file fd;
+	int r = temp_file(a, &fd);
+	if (r <= 0) {
+		return r;
 	}
+	enum phase prev = phase(a, PH_TEMP_WRITE);
 	bin *b = bin_new(a);
 	uchar *buf = b == NULL ? NULL : mem_alloc(a, a->cfg.fbuf + a->cfg.pad);
 	if (buf == NULL || write_all(a, fd, h->base, used) < 0) {
@@ -616,8 +642,9 @@ static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
 			mem_free(a, buf, a->cfg.fbuf + a->cfg.pad);
 			bin_free(a, b);
 		}
-		plat_close(fd);
-		return NULL;
+		temp_close(a->sh, fd);
+		phase(a, prev);
+		return -1;
 	}
 	a->st.temp_bytes += used;
 	b->file_bytes = used;
@@ -629,7 +656,8 @@ static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
 	a->fbins++;
 	note_counts(a);
 	phase(a, prev);
-	return b;
+	*out = b;
+	return 1;
 }
 
 /*
@@ -805,11 +833,12 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 					if (reserve(a, grown) < 0) {
 						return vbin_add_failed(nd, slot, v, &h, t);
 					}
-					if (over_limit(a, grown)) {
-						bin *bn = vbin_spill(a, &h, t);
-						if (bn == NULL) {
-							return vbin_add_failed(nd, slot, v, &h, t);
-						}
+					bin *bn;
+					int r = over_limit(a, grown) ? vbin_spill(a, &h, t, &bn) : 0;
+					if (r < 0) {
+						return vbin_add_failed(nd, slot, v, &h, t);
+					}
+					if (r > 0) {
 						nd->slot[slot] = bn;
 						a->trie_bytes += (uint64_t)(b - key);
 						continue;
@@ -976,7 +1005,7 @@ static int load_bin(arena *a, node *rt, bin *b, const uchar *r, size_t rlen) {
 				return -1;
 			}
 		}
-		plat_close(b->fd);
+		temp_close(a->sh, b->fd);
 		b->fd = PLAT_NO_FILE;
 		a->fbins--;
 	}
@@ -1367,6 +1396,10 @@ static const char *config_init(config *c, const bds_options *opt) {
 
 	size_t file_limit = (size_t)opt->max_temp_files;
 	size_t open_limit = plat_file_limit();
+	/* Leave room for standard streams, inputs, and the caller's files.
+	 * Buckets that cannot get a file stay in memory, over the limit. */
+	c->max_files = open_limit == SIZE_MAX ? SIZE_MAX
+	               : open_limit > 64 ? open_limit - 64 : open_limit / 2;
 	if (open_limit != SIZE_MAX) {
 		size_t avail = open_limit > 64 ? open_limit - 64 : 8;
 		/* With threads, every loader and output worker has buckets of its
@@ -1444,7 +1477,7 @@ static void free_subtree(arena *a, node *nd) {
 			}
 			mem_free(a, b->buf, bin_buf_size(a, b));
 			if (b->fd >= 0) {
-				plat_close(b->fd);
+				temp_close(a->sh, b->fd);
 			}
 		} else {
 			vbin_hdr h;
@@ -2607,7 +2640,7 @@ static void release_source(shared *sh, source *s) {
 			free(k);
 		}
 		if (b->fd >= 0) {
-			plat_close(b->fd);
+			temp_close(sh, b->fd);
 		}
 		free(b->buf);
 		sh_sub(sh, s->mem);
@@ -2833,6 +2866,7 @@ bds_sorter *bds_new(const bds_options *opt, char *err, size_t errlen) {
 		} else {
 			atomic_init(&s->sh->mem, 0);
 			atomic_init(&s->sh->peak, 0);
+			atomic_init(&s->sh->files, 0);
 			if ((s->main = arena_new(&s->cfg, s->sh, ARENA_IBUF | ARENA_OBUF)) == NULL) {
 				problem = "out of memory";
 			}

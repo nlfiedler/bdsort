@@ -45,6 +45,14 @@ for type in random genome words unique url records; do
 	fi
 done
 
+# Few open files allowed: threads share them, and buckets that cannot have
+# one stay in memory.  (Skipped where the shell cannot lower the limit.)
+if (ulimit -n 96) 2>/dev/null; then
+	(ulimit -n 96; "$BDSORT" -j 3 -S 1M --block 64K -k 255 -T "$WORK/tmp-random" \
+		"$WORK/random.txt" > "$WORK/files.got")
+	same "few open files" "$WORK/random.want" "$WORK/files.got"
+fi
+
 # Standard input, and several inputs including "-".
 "$BDSORT" < "$WORK/words.txt" > "$WORK/stdin.got"
 same "standard input" "$WORK/words.want" "$WORK/stdin.got"
