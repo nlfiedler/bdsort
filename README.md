@@ -5,8 +5,9 @@
 as `LC_ALL=C sort`, and it handles inputs much larger than memory by spilling buckets to
 temporary files.
 
-On generated data sets of 256 MiB it runs 2.8 to 8.6 times faster than single-threaded GNU `sort`
-(see [Performance](#performance)).
+On generated data sets of 256 MiB it runs 2.8 to 8.8 times faster than GNU `sort` when both
+use one thread, and 3.4 to 9.2 times faster when both use eight (see
+[Performance](#performance)).
 
 ## How it works
 
@@ -37,6 +38,14 @@ sort:
 This means the input is read once, written to temporary files at most once (when it doesn't
 fit in memory), and read back once. No merge passes are needed.
 
+With several threads (`-j`), step 3 runs in parallel. The finished trie is cut into tasks in
+output order, each a run of bins holding at least a block of keys. Worker threads take tasks
+in turn and sort them independently, each with its own trie nodes, bins, and buffers, so they
+share nothing but a count of memory in use. The calling thread writes the tasks' output in
+order as it becomes ready. A worker waits before starting a task when the memory it needs
+would go over the limit. The task currently being written never waits, so work always moves
+forward. Reading the input still uses one thread.
+
 The source is in `src/bds.c`, and the comment at the top of that file explains the details.
 
 ## Usage
@@ -54,6 +63,7 @@ standard output.
 | `-S`, `--memory=SIZE` | Approximate memory limit (default 1G). |
 | `-k`, `--max-key=N` | Longest line accepted, in bytes, not counting the newline (default 511, at most 4095). |
 | `-T`, `--temp-dir=DIR` | Directory for temporary files (default `$TMPDIR` or `/tmp`). |
+| `-j`, `--threads=N` | Threads for sorting and writing (default: the number of processors, up to 8). |
 | `-v`, `--verbose` | Print statistics and per-phase timings to standard error. |
 | `--cache=SIZE` | CPU cache size to tune for (default 1M). |
 | `--block=SIZE` | I/O block and bucket buffer size (default 512K). |
@@ -78,11 +88,13 @@ Things to know:
 - Lines may contain any byte except NUL. Each line must be no longer than `--max-key`; a
   longer line stops the sort with an error giving its line number.
 - If the last line of a file has no newline, one is added.
-- The memory limit is a target, not a guarantee. Usage can briefly overshoot it, by about 10%
-  in the tests so far.
+- The memory limit is a target, not a guarantee. Usage can briefly overshoot it, by about 15%
+  in the tests so far, with any number of threads.
 - Temporary files are deleted as soon as they are created, so they never outlive the
   process, even if it is killed.
-- `bdsort` uses a single thread.
+- The output is the same for any number of threads. Threads help most when the data fits in
+  memory. When it doesn't, the memory limit leaves room for only a few tasks at a time, so
+  more than 2 to 4 threads gain little.
 
 ## Requirements
 
@@ -96,6 +108,7 @@ Things to know:
 make                 # builds build/bdsort
 make test            # unit tests and command line tests
 make sanitize        # the same tests built with AddressSanitizer and UBSan
+make tsan            # the same tests built with ThreadSanitizer
 make bench           # performance comparison with sort(1); see below
 make clean
 ```
@@ -109,10 +122,12 @@ The tests are in two parts:
   empty, duplicate-heavy, long shared prefixes, all byte values, CRLF line endings, missing
   final newlines, and others. It also uses option settings that force each internal code
   path (bursting, sink bins, spilling to files, reloading oversized bins), and finishes with
-  randomized runs. Each test also checks that all memory was released. To run only some tests,
-  name them: `build/unit_tests tiny_cache spill_to_temp_files`.
+  randomized runs. The thread tests check that 2, 3, and 8 threads produce the same output as
+  one, and that a write error stops all the threads cleanly. Each test also checks that all
+  memory was released. To run only some tests, name them:
+  `build/unit_tests tiny_cache spill_to_temp_files`.
 - `tests/cli_test.sh` runs the `bdsort` command against `LC_ALL=C sort` on every generated data
-  set. It covers tiny memory limits, standard input, multiple inputs, writing the output over
+  set, with one thread and with several. It covers tiny memory limits, standard input, multiple inputs, writing the output over
   an input, and error cases.
 
 ## Performance
@@ -131,28 +146,34 @@ those in the burstsort papers, plus the records of the Sort Benchmark's `gensort
 | `records` | `gensort -a` style 100-byte records |
 
 Settings come from environment variables: `SIZE` (default 256M), `TYPES`, `MEMORY` (default 1G,
-used for both programs), `DATA_DIR` (generated files are kept and reused), `BDSORT_OPTS`, and
-`SORT_OPTS`. With GNU `sort`, `--parallel=1` is passed by default so both programs use one
-thread. For example, to sort 4 GiB with a 512 MiB limit so the temporary-file path is used:
+used for both programs), `THREADS` (default 1, used for both programs: `-j` for `bdsort` and
+`--parallel` for GNU `sort`), `DATA_DIR` (generated files are kept and reused), `BDSORT_OPTS`,
+and `SORT_OPTS`. For example, to sort 4 GiB with a 512 MiB limit so the temporary-file path is
+used:
 
 ```sh
 SIZE=4G MEMORY=512M TYPES="random url" make bench
 ```
 
-Sample results: Apple M6 (macOS), GNU sort 9.12 with `--parallel=1`, 256 MiB per data set,
-1 GiB memory limit, input files cached:
+Sample results: Apple M6 (macOS), GNU sort 9.12, 256 MiB per data set, 1 GiB memory limit,
+input files cached. Times are in seconds.
 
-| Data set | bdsort (s) | bdsort (MiB/s) | sort (s) | sort (MiB/s) | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| random | 1.44 | 178 | 7.60 | 34 | 5.3× |
-| genome | 0.75 | 340 | 6.44 | 40 | 8.6× |
-| words | 1.16 | 221 | 9.73 | 26 | 8.4× |
-| unique | 1.35 | 190 | 7.13 | 36 | 5.3× |
-| url | 0.73 | 350 | 2.53 | 101 | 3.5× |
-| records | 0.33 | 783 | 0.92 | 280 | 2.8× |
+| Data set | bdsort, 1 thread | sort, 1 thread | Speedup | bdsort, 8 threads | sort, 8 threads | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| random | 1.45 | 7.64 | 5.3× | 0.51 | 3.91 | 7.6× |
+| genome | 0.76 | 6.48 | 8.6× | 0.33 | 3.05 | 9.2× |
+| words | 1.17 | 10.29 | 8.8× | 0.74 | 4.25 | 5.7× |
+| unique | 1.37 | 7.23 | 5.3× | 0.43 | 3.65 | 8.5× |
+| url | 0.74 | 2.54 | 3.4× | 0.33 | 1.55 | 4.6× |
+| records | 0.34 | 0.93 | 2.8× | 0.15 | 0.50 | 3.4× |
 
-With 2 GiB inputs and a 256 MiB memory limit, `bdsort` was 4.6 to 8.7 times faster (random:
-13.7 s against 67.8 s).
+With eight threads, `bdsort` spends most of its time reading the input and building the
+trie, which still uses one thread. That is why `words`, whose many duplicates make that step
+the slowest, gains least.
+
+With 2 GiB inputs and a 256 MiB memory limit on one thread, `bdsort` was 4.6 to 8.7 times
+faster (random: 13.7 s against 67.8 s). With 1 GiB of `random` and a 128 MiB limit, two to four
+threads cut the time from 6.9 s to 4.5 s, with the same peak memory as one thread.
 
 ## Development container
 
@@ -174,6 +195,13 @@ docker run --rm -v "$PWD":/workspace -w /workspace bdsort-dev \
     sh -c 'make CC=gcc BUILD=build/gcc test sanitize && make CC=clang BUILD=build/clang test sanitize'
 ```
 
+ThreadSanitizer needs two workarounds in a container:
+
+- Add `--security-opt seccomp=unconfined` to `docker run`. This lets the sanitizer turn off
+  address randomization.
+- With GCC, run the build under `setarch $(uname -m) -R make CC=gcc ... tsan`. GCC 14's
+  ThreadSanitizer otherwise rejects the memory layout of recent Linux kernels.
+
 ## Using the library
 
 The sorter in `src/bds.c` can be used without the command line program. It reads keys from
@@ -185,6 +213,7 @@ streams or memory and writes them sorted:
 bds_options opt;
 bds_options_init(&opt);
 opt.memory_limit = 256 << 20;
+opt.threads = 4;               /* the library defaults to 1 */
 
 char err[256];
 bds_sorter *s = bds_new(&opt, err, sizeof err);

@@ -25,15 +25,17 @@ same() {
 	if cmp -s "$2" "$3"; then pass "$1"; else fail "$1"; fi
 }
 
-# Every data set, with default settings and with tiny memory and blocks
-# so that buckets spill to temporary files.
+# Every data set, with default settings on one and four threads, and with
+# tiny memory and blocks so that buckets spill to temporary files.
 for type in random genome words unique url records; do
 	"$GENDATA" $type 3M 7 > "$WORK/$type.txt"
 	sort "$WORK/$type.txt" > "$WORK/$type.want"
-	"$BDSORT" "$WORK/$type.txt" > "$WORK/$type.got"
+	"$BDSORT" -j 1 "$WORK/$type.txt" > "$WORK/$type.got"
 	same "$type" "$WORK/$type.want" "$WORK/$type.got"
+	"$BDSORT" -j 4 "$WORK/$type.txt" > "$WORK/$type.got"
+	same "$type with 4 threads" "$WORK/$type.want" "$WORK/$type.got"
 	mkdir "$WORK/tmp-$type"
-	"$BDSORT" -S 1M --block 64K -k 255 -T "$WORK/tmp-$type" -o "$WORK/$type.got2" \
+	"$BDSORT" -j 3 -S 1M --block 64K -k 255 -T "$WORK/tmp-$type" -o "$WORK/$type.got2" \
 		"$WORK/$type.txt"
 	same "$type with temporary files" "$WORK/$type.want" "$WORK/$type.got2"
 	if [ -z "$(ls -A "$WORK/tmp-$type")" ]; then
@@ -80,6 +82,7 @@ expect_status() {
 expect_status "missing input file" 2 "$BDSORT" "$WORK/does-not-exist"
 expect_status "unknown option" 2 "$BDSORT" --no-such-option
 expect_status "invalid size" 2 "$BDSORT" -S lots
+expect_status "invalid threads" 2 "$BDSORT" -j 0
 printf 'ok\n%0300d\n' 0 > "$WORK/long.txt"
 expect_status "line too long" 2 "$BDSORT" -k 100 "$WORK/long.txt"
 if grep -q "line 2 is longer" "$WORK/err.txt"; then

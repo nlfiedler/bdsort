@@ -8,9 +8,10 @@ CC ?= cc
 CFLAGS ?= -O2 -g
 WARNINGS = -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes \
 	-Wmissing-prototypes -Wpointer-arith -Wcast-qual -Wformat=2
-ALL_CFLAGS = -std=c11 $(WARNINGS) $(CFLAGS)
+ALL_CFLAGS = -std=c11 -pthread $(WARNINGS) $(CFLAGS)
 SANITIZE = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	-fno-sanitize-recover=undefined
+TSAN = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
 
 # Build output; override to keep several builds side by side.
 BUILD ?= build
@@ -19,7 +20,7 @@ LIB_SRC = src/bds.c src/mkqsort.c
 LIB_OBJ = $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 HEADERS = src/bdsort.h src/mkqsort.h
 
-.PHONY: all test unit-test cli-test sanitize bench clean
+.PHONY: all test unit-test cli-test sanitize tsan bench clean
 
 all: $(BUILD)/bdsort
 
@@ -50,6 +51,10 @@ cli-test: $(BUILD)/bdsort $(BUILD)/gendata
 sanitize:
 	$(MAKE) BUILD=$(BUILD)/sanitize CFLAGS="$(SANITIZE)" \
 		LDFLAGS="-fsanitize=address,undefined" test
+
+# Run the tests built with ThreadSanitizer.
+tsan:
+	$(MAKE) BUILD=$(BUILD)/tsan CFLAGS="$(TSAN)" LDFLAGS="-fsanitize=thread" test
 
 # Compare against sort(1) on generated data; see bench/bench.sh for settings.
 bench: $(BUILD)/bdsort $(BUILD)/gendata

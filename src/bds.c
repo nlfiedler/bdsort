@@ -41,7 +41,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,8 +123,19 @@ typedef struct config {
 	size_t node_limit;   /* bursting stops at this many nodes */
 	size_t node_capacity;
 	size_t bin_capacity;
+	int threads;         /* threads for the output phase */
 	char *temp_dir;
 } config;
+
+/* Memory in use by all of a sorter's arenas together, which is what the
+ * memory limit applies to. */
+typedef struct shared {
+	atomic_size_t mem;
+	atomic_size_t peak;
+} shared;
+
+typedef struct par par;
+typedef struct oblock oblock;
 
 /*
  * Everything one thread needs to load keys into a trie or to write a trie
@@ -132,7 +145,7 @@ typedef struct config {
  */
 typedef struct arena {
 	config cfg;
-	size_t mem_limit;    /* this arena's share of cfg.mem_limit */
+	shared *sh;          /* the one thing all arenas update; atomically */
 
 	/* Node pool.  Slots are classified by address, so nodes and bins
 	 * come from contiguous pools. */
@@ -148,7 +161,7 @@ typedef struct arena {
 	size_t heap_len;
 
 	size_t vbins, sbins, fbins, sinks;
-	size_t mem;
+	size_t mem;          /* this arena's part of sh->mem */
 	size_t fixed_mem;    /* memory in buffers that live as long as the arena */
 	uint64_t trie_bytes; /* bytes inserted into the current (sub-)trie */
 
@@ -162,7 +175,12 @@ typedef struct arena {
 	uchar *carry_buf;    /* output: string split between two blocks */
 	uchar *obuf;         /* output buffer: block + pad bytes */
 	size_t olen;
-	FILE *out;
+	FILE *out;           /* where flush_output writes; NULL in a worker */
+
+	/* Output workers only (see "Parallel output"). */
+	par *par;
+	oblock *cur;         /* the output block obuf belongs to, or NULL */
+	size_t task;         /* task being worked on */
 
 	bds_stats st;
 	enum phase phase;
@@ -172,7 +190,8 @@ typedef struct arena {
 
 struct bds_sorter {
 	config cfg;
-	arena *main;         /* loads all input and writes all output, for now */
+	shared *sh;          /* allocated separately so const sorters can read it */
+	arena *main;         /* loads all input; writes output if single-threaded */
 	int written;
 	char err[256];       /* misuse of the API; arena errors are separate */
 };
@@ -192,6 +211,14 @@ static int fail(arena *a, const char *fmt, ...) {
 		va_end(ap);
 	}
 	return -1;
+}
+
+/* strerror is not thread safe; this is. */
+static const char *errmsg(int e, char *buf, size_t n) {
+	if (strerror_r(e, buf, n) != 0) {
+		snprintf(buf, n, "error %d", e);
+	}
+	return buf;
 }
 
 static double elapsed(const struct timespec *a, const struct timespec *b) {
@@ -221,6 +248,20 @@ static enum phase phase(arena *a, enum phase next) {
 	return prev;
 }
 
+static void sh_add(shared *sh, size_t n) {
+	size_t total = atomic_fetch_add_explicit(&sh->mem, n, memory_order_relaxed) + n;
+	size_t peak = atomic_load_explicit(&sh->peak, memory_order_relaxed);
+	while (total > peak &&
+	       !atomic_compare_exchange_weak_explicit(&sh->peak, &peak, total,
+	                                              memory_order_relaxed,
+	                                              memory_order_relaxed)) {
+	}
+}
+
+static void sh_sub(shared *sh, size_t n) {
+	atomic_fetch_sub_explicit(&sh->mem, n, memory_order_relaxed);
+}
+
 static void *mem_alloc(arena *a, size_t n) {
 	void *p = malloc(n);
 	if (p == NULL) {
@@ -228,9 +269,7 @@ static void *mem_alloc(arena *a, size_t n) {
 		return NULL;
 	}
 	a->mem += n;
-	if (a->mem > a->st.peak_memory) {
-		a->st.peak_memory = a->mem;
-	}
+	sh_add(a->sh, n);
 	return p;
 }
 
@@ -238,6 +277,7 @@ static void mem_free(arena *a, void *p, size_t n) {
 	if (p != NULL) {
 		free(p);
 		a->mem -= n;
+		sh_sub(a->sh, n);
 	}
 }
 
@@ -258,7 +298,8 @@ static int write_all(arena *a, int fd, const uchar *p, size_t n) {
 			if (errno == EINTR) {
 				continue;
 			}
-			return fail(a, "writing temporary file: %s", strerror(errno));
+			char eb[128];
+			return fail(a, "writing temporary file: %s", errmsg(errno, eb, sizeof eb));
 		}
 		p += w;
 		n -= (size_t)w;
@@ -275,7 +316,9 @@ static int temp_file(arena *a) {
 	snprintf(path, len, "%s/bdsort.XXXXXX", a->cfg.temp_dir);
 	int fd = mkstemp(path);
 	if (fd < 0) {
-		fail(a, "creating temporary file in %s: %s", a->cfg.temp_dir, strerror(errno));
+		char eb[128];
+		fail(a, "creating temporary file in %s: %s", a->cfg.temp_dir,
+		     errmsg(errno, eb, sizeof eb));
 	} else {
 		unlink(path); /* removed automatically when closed */
 	}
@@ -415,10 +458,15 @@ static int spill(arena *a, bin *b) {
 	return 0;
 }
 
-/* Spill the largest sink bins until `need` more bytes fit (bdsGetMem).
- * The limit is soft: if nothing is left to spill, carry on regardless. */
+/*
+ * Spill the largest sink bins until `need` more bytes fit (bdsGetMem).  The
+ * limit is on the memory of all arenas, but an arena can only spill its own
+ * bins.  The limit is soft: if nothing is left to spill, carry on regardless.
+ */
 static int reserve(arena *a, size_t need) {
-	while (a->mem + need > a->mem_limit && a->heap_len > 0) {
+	while (atomic_load_explicit(&a->sh->mem, memory_order_relaxed) + need >
+	           a->cfg.mem_limit &&
+	       a->heap_len > 0) {
 		if (spill(a, a->heap[0]) < 0) {
 			return -1;
 		}
@@ -790,14 +838,16 @@ static node *reload_bin(arena *a, bin *b) {
 		}
 		a->st.temp_bytes += (uint64_t)(b->ap - b->buf);
 		if (lseek(b->fd, 0, SEEK_SET) < 0) {
-			fail(a, "rewinding temporary file: %s", strerror(errno));
+			char eb[128];
+			fail(a, "rewinding temporary file: %s", errmsg(errno, eb, sizeof eb));
 			return NULL;
 		}
 		for (;;) {
 			phase(a, PH_TEMP_READ);
 			ssize_t n = read_full(b->fd, b->buf, a->cfg.block);
 			if (n < 0) {
-				fail(a, "reading temporary file: %s", strerror(errno));
+				char eb[128];
+				fail(a, "reading temporary file: %s", errmsg(errno, eb, sizeof eb));
 				return NULL;
 			}
 			if (n == 0) {
@@ -845,10 +895,17 @@ static node *reload_vbin(arena *a, uchar *tail) {
 /* Output                                                                 */
 /* ---------------------------------------------------------------------- */
 
+static int queue_output(arena *a, int refill);
+
+/* Write out the output buffer, or in a worker, queue it for the writer. */
 static int flush_output(arena *a) {
 	if (a->olen > 0) {
+		if (a->out == NULL) {
+			return queue_output(a, 1);
+		}
 		if (fwrite(a->obuf, 1, a->olen, a->out) != a->olen) {
-			return fail(a, "writing output: %s", strerror(errno));
+			char eb[128];
+			return fail(a, "writing output: %s", errmsg(errno, eb, sizeof eb));
 		}
 		a->st.bytes_out += a->olen;
 		a->olen = 0;
@@ -900,13 +957,13 @@ static int write_vbin(arena *a, uchar *tail, size_t depth, int c) {
 }
 
 /*
- * Walk the trie depth first in byte order, writing every key (bdsSrt).
- * Nodes are released as they are finished.  Each node's parent pointer and
- * the prefix array stand in for a recursion stack.
+ * Walk the trie depth first in byte order, writing every key (bdsSrt).  The
+ * keys below root all begin with a->prefix[0..depth).  Nodes are released
+ * as they are finished.  Each node's parent pointer and the prefix array
+ * stand in for a recursion stack.
  */
-static int emit(arena *a, node *root) {
+static int emit(arena *a, node *root, size_t depth) {
 	node *nd = root;
-	size_t depth = 0;
 	int c = -1; /* -1: this node's own keys have not been written yet */
 
 	root->parent = NULL;
@@ -1047,7 +1104,8 @@ static int arena_add(arena *a, FILE *in) {
 		}
 	}
 	if (ferror(in)) {
-		return fail(a, "reading input: %s", strerror(errno));
+		char eb[128];
+		return fail(a, "reading input: %s", errmsg(errno, eb, sizeof eb));
 	}
 	return finish_input(a);
 }
@@ -1073,7 +1131,7 @@ static int arena_write(arena *a, FILE *out) {
 	node *root = a->root;
 	a->root = NULL;
 	a->walk_root = root;
-	if (emit(a, root) < 0) {
+	if (emit(a, root, 0) < 0) {
 		return -1;
 	}
 	a->walk_root = NULL;
@@ -1082,10 +1140,12 @@ static int arena_write(arena *a, FILE *out) {
 		return -1;
 	}
 	if (fflush(out) != 0) {
-		return fail(a, "writing output: %s", strerror(errno));
+		char eb[128];
+		return fail(a, "writing output: %s", errmsg(errno, eb, sizeof eb));
 	}
 	phase(a, PH_NONE);
 	a->st.leaked_memory = a->mem - a->fixed_mem;
+	a->st.threads = 1;
 	return 0;
 }
 
@@ -1103,6 +1163,7 @@ void bds_options_init(bds_options *opt) {
 	opt->max_temp_files = 256;
 	opt->temp_dir = NULL;
 	opt->delimiter = '\n';
+	opt->threads = 1;
 }
 
 static size_t next_pow2(size_t n) {
@@ -1128,6 +1189,8 @@ static const char *config_init(config *c, const bds_options *opt) {
 		return "the burst level must not be negative";
 	} else if (opt->max_temp_files < 1) {
 		return "the bucket limit must be at least 1";
+	} else if (opt->threads < 1 || opt->threads > 256) {
+		return "the number of threads must be from 1 to 256";
 	}
 
 	memset(c, 0, sizeof *c);
@@ -1162,6 +1225,7 @@ static const char *config_init(config *c, const bds_options *opt) {
 		c->burst_level = c->max_level - 1;
 	}
 	c->mem_limit = opt->memory_limit;
+	c->threads = opt->threads;
 	c->max_count = opt->cache_size / 2 / sizeof(uchar *);
 
 	size_t file_limit = (size_t)opt->max_temp_files;
@@ -1261,14 +1325,15 @@ static void arena_free(arena *a) {
 	free(a);
 }
 
-/* Create an arena allowed `mem_limit` bytes, with an empty trie. */
-static arena *arena_new(const config *cfg, size_t mem_limit) {
+/* Create an arena with an empty trie; `input` if it will read input (and
+ * write output with flush_output), as opposed to a worker. */
+static arena *arena_new(const config *cfg, shared *sh, int input) {
 	arena *a = calloc(1, sizeof *a);
 	if (a == NULL) {
 		return NULL;
 	}
 	a->cfg = *cfg;
-	a->mem_limit = mem_limit;
+	a->sh = sh;
 
 	/* The pools are reserved address space, mostly untouched, so they are
 	 * not charged against the memory limit. */
@@ -1288,8 +1353,12 @@ static arena *arena_new(const config *cfg, size_t mem_limit) {
 		}
 	}
 
-	a->ibuf = mem_alloc(a, cfg->pad + cfg->block + 1);
-	a->obuf = mem_alloc(a, cfg->block + cfg->pad);
+	/* Workers use output blocks, not obuf. */
+	if (input && ((a->ibuf = mem_alloc(a, cfg->pad + cfg->block + 1)) == NULL ||
+	              (a->obuf = mem_alloc(a, cfg->block + cfg->pad)) == NULL)) {
+		arena_free(a);
+		return NULL;
+	}
 	a->prefix = mem_alloc(a, cfg->pad);
 	a->carry_buf = mem_alloc(a, cfg->pad);
 	a->ptrs = mem_alloc(a, (cfg->max_count + 1) * sizeof(uchar *));
@@ -1300,13 +1369,591 @@ static arena *arena_new(const config *cfg, size_t mem_limit) {
 	a->phase = PH_NONE;
 
 	if (a->nodes == NULL || a->free_nodes == NULL || a->bins == NULL ||
-	    a->free_bins == NULL || a->heap == NULL || a->ibuf == NULL ||
-	    a->obuf == NULL || a->prefix == NULL || a->carry_buf == NULL ||
+	    a->free_bins == NULL || a->heap == NULL || a->prefix == NULL || a->carry_buf == NULL ||
 	    a->ptrs == NULL || (a->root = node_new(a)) == NULL) {
 		arena_free(a);
 		return NULL;
 	}
 	return a;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Parallel output                                                        */
+/* ---------------------------------------------------------------------- */
+
+/*
+ * With several threads, bds_write splits the loaded trie into a sequence of
+ * "items" in output order: the keys that end at a node, and the leaves (vbins
+ * and bins) hanging from its slots.  Runs of consecutive items form "tasks"
+ * of at least a block of keys each.  Worker threads take tasks in order, each
+ * with its own arena: a worker adopts an item's leaf (moving it to its own
+ * memory account and bin pool), then sorts and formats it exactly as emit
+ * does in the single-threaded case.
+ *
+ * Formatted output goes into blocks queued on the task; the calling thread
+ * writes the queues task by task, the "head" task first, and frees the
+ * blocks.  Formatting a bin releases its memory as it fills output blocks,
+ * so output waiting to be written takes about the memory its keys took
+ * before.  What needs more memory is rebuilding a bin read back from a
+ * file, so before starting a task a worker waits until the task's estimated
+ * needs fit in the memory limit.  The head task never waits, so the tasks
+ * always make progress and the memory limit stays as soft as it is with one
+ * thread.
+ */
+
+enum { ITEM_NULLS, ITEM_VBIN, ITEM_BIN };
+
+typedef struct item {
+	void *leaf;          /* vbin tail, or bin in the main arena's pool */
+	uint64_t nulls;      /* ITEM_NULLS: keys equal to the prefix */
+	uint64_t cost;       /* bytes of keys, roughly */
+	size_t mem;          /* memory the leaf holds */
+	size_t prefix;       /* offset of the prefix in par->prefixes */
+	size_t depth;        /* prefix length */
+	int c;               /* the leaf's slot */
+	int kind;
+	int adopted;         /* taken over by a worker */
+} item;
+
+struct oblock {
+	oblock *next;
+	size_t len;
+	uchar buf[];         /* block + pad bytes */
+};
+
+typedef struct task {
+	size_t first, count; /* items */
+	size_t need;         /* memory the task needs, roughly */
+	oblock *head, *tail; /* output waiting to be written */
+	int done;            /* all output queued */
+} task;
+
+struct par {
+	/* mu guards next_task, head, reserved, the spare blocks, err, and each
+	 * task's queue and done flag; cv signals a change to any of them, or
+	 * that memory was released. */
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	task *tasks;         /* their items and needs are read-only */
+	size_t ntasks;
+	size_t next_task;    /* next task to hand out */
+	size_t head;         /* task being written */
+	size_t reserved;     /* needs of the tasks being worked on */
+	oblock *spare;       /* written blocks kept for reuse */
+	size_t nspare, max_spare;
+	atomic_int failed;   /* also read without mu, to stop early */
+	char err[256];       /* the first error; under mu */
+	/* Read-only while the workers run. */
+	item *items;
+	size_t nitems;
+	uchar *prefixes;
+	size_t prefix_len;
+	size_t block_bytes;  /* sizeof(oblock) + block + pad */
+};
+
+static void par_fail(par *p, const char *msg) {
+	pthread_mutex_lock(&p->mu);
+	if (!atomic_load(&p->failed)) {
+		snprintf(p->err, sizeof p->err, "%s", msg);
+		atomic_store(&p->failed, 1);
+	}
+	pthread_cond_broadcast(&p->cv);
+	pthread_mutex_unlock(&p->mu);
+}
+
+/* Output blocks are charged to the shared memory count only, because the
+ * writer frees blocks that workers allocated. */
+static void oblock_free(shared *sh, par *p, oblock *b) {
+	free(b);
+	sh_sub(sh, p->block_bytes);
+}
+
+/*
+ * Queue the worker's output block on its task, if it holds anything; then,
+ * if `refill`, give the worker an empty block.
+ */
+static int queue_output(arena *a, int refill) {
+	par *p = a->par;
+	pthread_mutex_lock(&p->mu);
+	if (a->olen > 0) {
+		oblock *b = a->cur;
+		task *t = &p->tasks[a->task];
+		b->len = a->olen;
+		b->next = NULL;
+		if (t->tail != NULL) {
+			t->tail->next = b;
+		} else {
+			t->head = b;
+		}
+		t->tail = b;
+		a->cur = NULL;
+		a->obuf = NULL;
+		a->olen = 0;
+		pthread_cond_broadcast(&p->cv);
+	}
+	if (refill && a->cur == NULL && p->spare != NULL) {
+		a->cur = p->spare;
+		p->spare = a->cur->next;
+		p->nspare--;
+	}
+	pthread_mutex_unlock(&p->mu);
+	if (refill && a->cur == NULL) {
+		if ((a->cur = malloc(p->block_bytes)) == NULL) {
+			return fail(a, "out of memory");
+		}
+		sh_add(a->sh, p->block_bytes);
+	}
+	if (a->cur != NULL) {
+		a->obuf = a->cur->buf;
+	}
+	return 0;
+}
+
+/*
+ * Before starting a task that needs `need` more bytes, wait until they fit
+ * in the memory limit, unless this is the task being written: that one
+ * never waits, so the others are sure to get their turn.  The needs of the
+ * tasks under way are counted until they finish, so that workers woken
+ * together do not all take the same free memory.
+ */
+static int await_memory(arena *a, size_t need) {
+	par *p = a->par;
+	pthread_mutex_lock(&p->mu);
+	while (!atomic_load(&p->failed) && a->task != p->head &&
+	       atomic_load_explicit(&a->sh->mem, memory_order_relaxed) + p->reserved +
+	               need > a->cfg.mem_limit) {
+		pthread_cond_wait(&p->cv, &p->mu);
+	}
+	p->reserved += need;
+	pthread_mutex_unlock(&p->mu);
+	return atomic_load(&p->failed) ? -1 : 0;
+}
+
+/* Count the items and prefix bytes of the trie below nd. */
+static void measure(const arena *a, const node *nd, size_t depth, size_t *items,
+                    size_t *bytes) {
+	*items += 1;
+	for (int c = 1; c < NSLOTS; c++) {
+		const void *v = nd->slot[c];
+		if (v == NULL) {
+			continue;
+		}
+		if (is_node(a, v)) {
+			*bytes += depth + 1;
+			measure(a, v, depth + 1, items, bytes);
+		} else {
+			*items += 1;
+		}
+	}
+}
+
+/*
+ * Turn the trie below nd, whose prefix is at par->prefixes + poff, into
+ * items in output order.  Leaves are detached from the main arena's
+ * accounts, to be adopted by workers; nodes are released.
+ */
+static void collect(arena *a, par *p, node *nd, size_t depth, size_t poff) {
+	if (nd->nulls > 0) {
+		item *it = &p->items[p->nitems++];
+		memset(it, 0, sizeof *it);
+		it->kind = ITEM_NULLS;
+		it->nulls = nd->nulls;
+		it->cost = nd->nulls * (depth + 1);
+		it->prefix = poff;
+		it->depth = depth;
+		it->c = -1;
+	}
+	for (int c = 1; c < NSLOTS; c++) {
+		void *v = nd->slot[c];
+		if (v == NULL) {
+			continue;
+		}
+		if (is_node(a, v)) {
+			size_t off = p->prefix_len;
+			memcpy(p->prefixes + off, p->prefixes + poff, depth);
+			p->prefixes[off + depth] = (uchar)c;
+			p->prefix_len += depth + 1;
+			collect(a, p, v, depth + 1, off);
+			continue;
+		}
+		item *it = &p->items[p->nitems++];
+		memset(it, 0, sizeof *it);
+		it->leaf = v;
+		it->prefix = poff;
+		it->depth = depth;
+		it->c = c;
+		if (is_bin(a, v)) {
+			bin *b = v;
+			it->kind = ITEM_BIN;
+			it->cost = (uint64_t)b->nblocks * a->cfg.block + (uint64_t)(b->ap - b->buf);
+			it->mem = a->cfg.sink_size;
+			if (b->fd < 0) {
+				it->mem += b->nblocks * (a->cfg.sink_size + sizeof(sink));
+				heap_remove(a, b);
+				a->sbins--;
+				a->sinks -= b->nblocks;
+			} else {
+				a->fbins--;
+			}
+		} else {
+			vbin_hdr h;
+			memcpy(&h, v, sizeof h);
+			it->kind = ITEM_VBIN;
+			it->cost = (uint64_t)((uchar *)v - h.base);
+			it->mem = a->cfg.level_size[h.level] + a->cfg.pad;
+			a->vbins--;
+		}
+		a->mem -= it->mem;
+	}
+	node_free(a, nd);
+}
+
+/* Memory needed to write an item beyond what it holds, roughly: a sub-trie
+ * takes about 1.1 times the size of its keys, and one rebuilt from memory
+ * frees the old blocks as it goes. */
+static size_t item_need(const item *it) {
+	if (it->kind == ITEM_BIN && ((const bin *)it->leaf)->fd >= 0) {
+		return (size_t)(it->cost + it->cost / 8);
+	}
+	return (size_t)(it->cost / 4);
+}
+
+/* Take over an item: put its leaf (or keys) under the holding node. */
+static int adopt(arena *a, item *it, node *hold) {
+	if (it->kind == ITEM_NULLS) {
+		hold->nulls = it->nulls;
+		return 0;
+	}
+	if (it->kind == ITEM_VBIN) {
+		a->vbins++;
+		hold->slot[it->c] = it->leaf;
+	} else {
+		const bin *src = it->leaf;
+		bin *b = bin_new(a);
+		if (b == NULL) {
+			return -1;
+		}
+		b->buf = src->buf;
+		b->ap = src->ap;
+		b->count = src->count;
+		b->nblocks = src->nblocks;
+		b->head = src->head;
+		b->tail = src->tail;
+		b->fd = src->fd;
+		if (b->fd < 0) {
+			a->sbins++;
+			a->sinks += b->nblocks;
+			heap_push(a, b);
+		} else {
+			a->fbins++;
+		}
+		hold->slot[it->c] = b;
+	}
+	a->mem += it->mem;
+	it->adopted = 1;
+	note_counts(a);
+	return 0;
+}
+
+static int run_task(arena *a, task *t) {
+	par *p = a->par;
+	if (await_memory(a, t->need) < 0 || queue_output(a, 1) < 0) {
+		return -1;
+	}
+	for (size_t i = t->first; i < t->first + t->count; i++) {
+		if (atomic_load_explicit(&p->failed, memory_order_relaxed)) {
+			return -1;
+		}
+		item *it = &p->items[i];
+		node *hold = node_new(a);
+		if (hold == NULL) {
+			return -1;
+		}
+		a->walk_root = hold;
+		if (adopt(a, it, hold) < 0) {
+			return -1;
+		}
+		memcpy(a->prefix, p->prefixes + it->prefix, it->depth);
+		if (emit(a, hold, it->depth) < 0) {
+			return -1;
+		}
+		a->walk_root = NULL;
+	}
+	if (queue_output(a, 0) < 0) {
+		return -1;
+	}
+	pthread_mutex_lock(&p->mu);
+	t->done = 1;
+	p->reserved -= t->need;
+	pthread_cond_broadcast(&p->cv);
+	pthread_mutex_unlock(&p->mu);
+	return 0;
+}
+
+static void *worker_main(void *arg) {
+	arena *a = arg;
+	par *p = a->par;
+	for (;;) {
+		pthread_mutex_lock(&p->mu);
+		size_t t = p->next_task;
+		int stop = t >= p->ntasks || atomic_load(&p->failed);
+		if (!stop) {
+			p->next_task++;
+		}
+		pthread_mutex_unlock(&p->mu);
+		if (stop) {
+			break;
+		}
+		a->task = t;
+		if (run_task(a, &p->tasks[t]) < 0) {
+			/* No message means another thread failed first. */
+			par_fail(p, a->err[0] != '\0' ? a->err : "cancelled");
+			break;
+		}
+	}
+	phase(a, PH_NONE);
+	return NULL;
+}
+
+/* Write the tasks' output in order, as the workers produce it. */
+static void write_tasks(arena *a, par *p, FILE *out) {
+	for (size_t t = 0; t < p->ntasks; t++) {
+		task *tk = &p->tasks[t];
+		pthread_mutex_lock(&p->mu);
+		p->head = t;
+		pthread_cond_broadcast(&p->cv);
+		pthread_mutex_unlock(&p->mu);
+		for (;;) {
+			pthread_mutex_lock(&p->mu);
+			while (tk->head == NULL && !tk->done && !atomic_load(&p->failed)) {
+				pthread_cond_wait(&p->cv, &p->mu);
+			}
+			oblock *b = atomic_load(&p->failed) ? NULL : tk->head;
+			if (b != NULL) {
+				tk->head = b->next;
+				if (tk->head == NULL) {
+					tk->tail = NULL;
+				}
+			}
+			pthread_mutex_unlock(&p->mu);
+			if (b == NULL) {
+				break;
+			}
+			phase(a, PH_WRITE);
+			size_t w = fwrite(b->buf, 1, b->len, out);
+			phase(a, PH_NONE);
+			if (w != b->len) {
+				char eb[128], msg[160];
+				snprintf(msg, sizeof msg, "writing output: %s", errmsg(errno, eb, sizeof eb));
+				oblock_free(a->sh, p, b);
+				par_fail(p, msg);
+				return;
+			}
+			a->st.bytes_out += b->len;
+			pthread_mutex_lock(&p->mu);
+			if (p->nspare < p->max_spare) {
+				b->next = p->spare;
+				p->spare = b;
+				p->nspare++;
+				b = NULL;
+			}
+			/* Memory was released, or a block can be reused. */
+			pthread_cond_broadcast(&p->cv);
+			pthread_mutex_unlock(&p->mu);
+			if (b != NULL) {
+				oblock_free(a->sh, p, b);
+			}
+		}
+		if (atomic_load(&p->failed)) {
+			return;
+		}
+	}
+}
+
+/* Release a leaf no worker adopted (after an error). */
+static void release_item(arena *a, item *it) {
+	if (it->kind == ITEM_VBIN) {
+		vbin_hdr h;
+		memcpy(&h, it->leaf, sizeof h);
+		free(h.base);
+	} else if (it->kind == ITEM_BIN) {
+		bin *b = it->leaf;
+		for (sink *k = b->head, *next; k != NULL; k = next) {
+			next = k->next;
+			free(k->buf);
+			free(k);
+		}
+		if (b->fd >= 0) {
+			close(b->fd);
+		}
+		free(b->buf);
+	}
+	sh_sub(a->sh, it->mem);
+}
+
+/* Add a worker's counts and times to d.  The workers' "most at once"
+ * counts are added up, as they may all peak together. */
+static void add_stats(bds_stats *d, const bds_stats *w) {
+	d->temp_bytes += w->temp_bytes;
+	d->max_nodes += w->max_nodes;
+	d->max_vbins += w->max_vbins;
+	d->max_sbins += w->max_sbins;
+	d->max_sinks += w->max_sinks;
+	d->max_fbins += w->max_fbins;
+	d->insert_time += w->insert_time;
+	d->sort_time += w->sort_time;
+	d->write_time += w->write_time;
+	d->temp_write_time += w->temp_write_time;
+	d->temp_read_time += w->temp_read_time;
+}
+
+/* Split the main arena's trie into items and tasks.  Returns -1 if out of
+ * memory, leaving the trie alone. */
+static int plan_tasks(arena *a, par *p, size_t *max_items, size_t *prefix_bytes) {
+	*max_items = 0;
+	*prefix_bytes = 0;
+	measure(a, a->root, 0, max_items, prefix_bytes);
+	p->items = mem_alloc(a, *max_items * sizeof(item));
+	p->tasks = mem_alloc(a, *max_items * sizeof(task));
+	p->prefixes = mem_alloc(a, *prefix_bytes + 1);
+	if (p->items == NULL || p->tasks == NULL || p->prefixes == NULL) {
+		return -1;
+	}
+	collect(a, p, a->root, 0, 0);
+	a->root = NULL;
+
+	/* Group the items into tasks of at least a block of keys. */
+	uint64_t cost = 0;
+	for (size_t i = 0; i < p->nitems; i++) {
+		if (i == 0 || cost >= a->cfg.block) {
+			task *t = &p->tasks[p->ntasks++];
+			memset(t, 0, sizeof *t);
+			t->first = i;
+			cost = 0;
+		}
+		task *t = &p->tasks[p->ntasks - 1];
+		t->count++;
+		t->need += item_need(&p->items[i]);
+		cost += p->items[i].cost;
+	}
+	return 0;
+}
+
+/* Write out the main arena's trie using worker threads. */
+static int parallel_write(bds_sorter *s, FILE *out) {
+	arena *a = s->main;
+	struct timespec start, end;
+	phase(a, PH_NONE);
+	clock_gettime(CLOCK_MONOTONIC, &start);
+
+	par p;
+	memset(&p, 0, sizeof p);
+	p.block_bytes = sizeof(oblock) + a->cfg.block + a->cfg.pad;
+	size_t max_items, prefix_bytes;
+	phase(a, PH_SORT);
+	int status = plan_tasks(a, &p, &max_items, &prefix_bytes);
+	phase(a, PH_NONE);
+
+	size_t nworkers = status < 0 ? 0 : (size_t)a->cfg.threads;
+	if (nworkers > p.ntasks) {
+		nworkers = p.ntasks;
+	}
+	p.max_spare = 2 * nworkers;
+	arena *workers[256] = {NULL};
+	pthread_t threads[256];
+	size_t started = 0;
+	pthread_mutex_init(&p.mu, NULL);
+	pthread_cond_init(&p.cv, NULL);
+	for (size_t i = 0; i < nworkers; i++) {
+		workers[i] = arena_new(&a->cfg, a->sh, 0);
+		if (workers[i] == NULL) {
+			break;
+		}
+		workers[i]->par = &p;
+		if (pthread_create(&threads[i], NULL, worker_main, workers[i]) != 0) {
+			break;
+		}
+		started++;
+	}
+	if (started == 0 && p.ntasks > 0) {
+		par_fail(&p, "cannot start a thread");
+	}
+	write_tasks(a, &p, out);
+	if (!atomic_load(&p.failed) && fflush(out) != 0) {
+		char eb[128], msg[160];
+		snprintf(msg, sizeof msg, "writing output: %s", errmsg(errno, eb, sizeof eb));
+		par_fail(&p, msg);
+	}
+	for (size_t i = 0; i < started; i++) {
+		pthread_join(threads[i], NULL);
+	}
+	pthread_cond_destroy(&p.cv);
+	pthread_mutex_destroy(&p.mu);
+
+	/* Everything is single-threaded again: release what is left. */
+	for (size_t t = 0; t < p.ntasks; t++) {
+		for (oblock *b = p.tasks[t].head, *next; b != NULL; b = next) {
+			next = b->next;
+			oblock_free(a->sh, &p, b);
+		}
+	}
+	for (oblock *b = p.spare, *next; b != NULL; b = next) {
+		next = b->next;
+		oblock_free(a->sh, &p, b);
+	}
+	for (size_t i = 0; i < p.nitems; i++) {
+		item *it = &p.items[i];
+		if (!it->adopted) {
+			release_item(a, it);
+		}
+		if (it->kind == ITEM_BIN) {
+			bin_free(a, it->leaf);
+		}
+	}
+	mem_free(a, p.items, max_items * sizeof(item));
+	mem_free(a, p.tasks, max_items * sizeof(task));
+	mem_free(a, p.prefixes, prefix_bytes + 1);
+
+	/* The workers' peaks follow the main arena's (loading). */
+	bds_stats ws;
+	memset(&ws, 0, sizeof ws);
+	size_t leaked = a->mem - a->fixed_mem;
+	for (size_t i = 0; i < nworkers && workers[i] != NULL; i++) {
+		arena *w = workers[i];
+		if (w->cur != NULL) {
+			oblock_free(a->sh, &p, w->cur);
+			w->cur = NULL;
+		}
+		w->obuf = NULL; /* pointed into w->cur, which arena_free must not free */
+		add_stats(&ws, &w->st);
+		leaked += w->mem - w->fixed_mem;
+		arena_free(w);
+	}
+	bds_stats *st = &a->st;
+	st->max_nodes = MAX(st->max_nodes, ws.max_nodes);
+	st->max_vbins = MAX(st->max_vbins, ws.max_vbins);
+	st->max_sbins = MAX(st->max_sbins, ws.max_sbins);
+	st->max_sinks = MAX(st->max_sinks, ws.max_sinks);
+	st->max_fbins = MAX(st->max_fbins, ws.max_fbins);
+	st->temp_bytes += ws.temp_bytes;
+	st->insert_time += ws.insert_time;
+	st->sort_time += ws.sort_time;
+	st->write_time += ws.write_time;
+	st->temp_write_time += ws.temp_write_time;
+	st->temp_read_time += ws.temp_read_time;
+	st->threads = (int)started;
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	st->total_time += elapsed(&start, &end);
+	st->leaked_memory = leaked;
+
+	if (status < 0) {
+		return -1;
+	}
+	if (atomic_load(&p.failed)) {
+		snprintf(s->err, sizeof s->err, "%s", p.err);
+		return -1;
+	}
+	return 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1316,8 +1963,17 @@ static arena *arena_new(const config *cfg, size_t mem_limit) {
 bds_sorter *bds_new(const bds_options *opt, char *err, size_t errlen) {
 	bds_sorter *s = calloc(1, sizeof *s);
 	const char *problem = s == NULL ? "out of memory" : config_init(&s->cfg, opt);
-	if (problem == NULL && (s->main = arena_new(&s->cfg, s->cfg.mem_limit)) == NULL) {
-		problem = "out of memory";
+	if (problem == NULL) {
+		s->sh = malloc(sizeof *s->sh);
+		if (s->sh == NULL) {
+			problem = "out of memory";
+		} else {
+			atomic_init(&s->sh->mem, 0);
+			atomic_init(&s->sh->peak, 0);
+			if ((s->main = arena_new(&s->cfg, s->sh, 1)) == NULL) {
+				problem = "out of memory";
+			}
+		}
 	}
 	if (problem != NULL) {
 		if (err != NULL && errlen > 0) {
@@ -1334,6 +1990,7 @@ void bds_free(bds_sorter *s) {
 		return;
 	}
 	arena_free(s->main);
+	free(s->sh);
 	free(s->cfg.temp_dir);
 	free(s);
 }
@@ -1344,6 +2001,7 @@ const char *bds_error(const bds_sorter *s) {
 
 void bds_get_stats(const bds_sorter *s, bds_stats *stats) {
 	*stats = s->main->st;
+	stats->peak_memory = atomic_load(&s->sh->peak);
 }
 
 /* Refuse to work after an error or once the output has been written. */
@@ -1377,5 +2035,8 @@ int bds_write(bds_sorter *s, FILE *out) {
 		return -1;
 	}
 	s->written = 1;
+	if (s->cfg.threads > 1) {
+		return parallel_write(s, out);
+	}
 	return arena_write(s->main, out);
 }

@@ -14,7 +14,8 @@ The current code is a 2026 rewrite of David's 2009 research harness (original at
 make                         # build/bdsort (gendata is built by test/bench)
 make test                    # unit tests + CLI tests
 make sanitize                # same tests with ASan + UBSan (build/sanitize)
-make bench                   # bdsort vs sort(1); env: SIZE, TYPES, MEMORY, DATA_DIR, BDSORT_OPTS, SORT_OPTS
+make tsan                    # same tests with ThreadSanitizer (build/tsan)
+make bench                   # bdsort vs sort(1); env: SIZE, TYPES, MEMORY, THREADS, DATA_DIR, BDSORT_OPTS, SORT_OPTS
 build/unit_tests NAME...     # run only the named unit tests (names as in RUN(...) in tests/unit_tests.c)
 make CC=gcc BUILD=build/gcc test   # alternate compiler / build dir
 ```
@@ -23,15 +24,20 @@ Warnings are strict (`-Wall -Wextra -Wpedantic -Wshadow ...`); keep the build wa
 
 ### Linux testing
 
-`.devcontainer/` has a Debian image with gcc, clang (+ `libclang-rt-dev` for sanitizers), gdb, valgrind. On this machine the Docker context points at a **remote** daemon (linux/x86_64), so `-v` bind mounts are empty. Stream the tree in instead:
+`.devcontainer/` has a Debian image with gcc, clang (+ `libclang-rt-dev` for sanitizers), gdb, valgrind. Two Docker contexts are available on this machine:
+
+- `colima` (current default): local linux/arm64 VM; bind mounts of the project work.
+- `yubaba`: remote linux/x86_64 host on the LAN; bind mounts are empty there, so stream the tree with tar. Use it for x86_64 coverage (`char` is signed on x86_64 but unsigned on arm64 Linux).
+
+The image must be built per context (`docker [--context yubaba] build -t bdsort-dev .devcontainer`). One command for both, ThreadSanitizer included (`seccomp=unconfined` lets TSan disable ASLR; GCC 14's TSan also needs `setarch -R` on recent kernels):
 
 ```sh
-docker build -t bdsort-dev .devcontainer
-tar --exclude=./build --exclude=./.git -cf - . | docker run --rm -i bdsort-dev \
-  bash -c 'mkdir /tmp/w && cd /tmp/w && tar -xf - && make CC=gcc BUILD=build/gcc test sanitize && make CC=clang BUILD=build/clang test sanitize'
+tar --no-xattrs --exclude=./build --exclude=./.git -cf - . | docker [--context yubaba] run --rm -i \
+  --security-opt seccomp=unconfined bdsort-dev bash -c 'mkdir /tmp/w && cd /tmp/w && tar -xf - &&
+  for cc in gcc clang; do setarch $(uname -m) -R make CC=$cc BUILD=build/$cc test sanitize tsan; done'
 ```
 
-Linux x86_64 matters: `char` is signed there, and GCC's UBSan and LeakSanitizer catch things Apple's toolchain does not.
+GCC's UBSan and LeakSanitizer catch things Apple's toolchain does not.
 
 ## Architecture
 
@@ -39,7 +45,8 @@ Linux x86_64 matters: `char` is signed there, and GCC's UBSan and LeakSanitizer 
 - `src/bds.c` — the algorithm; no globals. State is split three ways, in preparation for multithreading:
   - `config`: settings derived from `bds_options`, immutable after `bds_new`; each arena holds a copy (`a->cfg.pad`).
   - `arena`: everything one thread needs to load or write a trie (node/bin pools, spill heap, memory account and share of the limit, buffers, stats, error). Arenas share nothing, so they need no locking. All algorithm functions take an `arena *a`.
-  - `bds_sorter`: owns the config and arenas (currently one, `main`) and implements the public API.
+  - `bds_sorter`: owns the config, the `shared` memory counter, and the `main` arena (which loads all input), and implements the public API.
+  - With `threads > 1`, `bds_write` runs `parallel_write` (section "Parallel output"): `collect` turns the loaded trie into items (node nulls and leaves) in output order, detaching leaves from the main arena's accounts; consecutive items form tasks of ≥ 1 block of keys. Workers (one arena each, no `ibuf`/`obuf`) `adopt` an item into a holding node and run the ordinary `emit` on it; output goes into `oblock`s queued on the task, and the calling thread writes tasks in order. `threads == 1` keeps the original `arena_write` path.
 - `src/mkqsort.c` — Bentley–Sedgewick multikey quicksort over NUL-terminated strings, unsigned byte order.
 - `src/main.c` — getopt_long CLI; opens the output only after all input is loaded so `-o` may name an input.
 - `bench/gendata.c` — synthetic data sets (random, genome, words, unique, url, records); `bench/bench.sh` compares with `sort` and verifies identical output.
@@ -51,9 +58,10 @@ Key invariants in `bds.c` that span several functions:
 - **Block ≥ pad².** Guarantees a child produced by bursting a largest-size bin never needs a level above `max_level`. `bds_new` enforces it.
 - **Two insertion modes** in `insert_keys`: loading (keys end in the delimiter, bins burst only at `max_level`, bucket limit `file_limit`) and reloading during output (strings end in NUL, burst at `burst_level`, limit `2*file_limit`). These mirror `bdsAddKeysD` / `bdsAddKeys`.
 - **Node pool headroom.** Bursting stops at `node_limit` (cache budget), but the pool has `pad + 1` extra nodes for sub-trie roots created while writing (depth is bounded by key length). Bins are bounded by `node_capacity * 255`.
-- **Memory accounting.** All variable allocations go through `mem_alloc`/`mem_free` with matching sizes; `reserve()` spills the sink bin with the most blocks (max-heap) when over `mem_limit` (soft limit). After `bds_write`, `stats.leaked_memory` must be 0; the unit tests assert this.
+- **Memory accounting.** All variable allocations go through `mem_alloc`/`mem_free` with matching sizes, which update the arena's own `mem` (for leak checks) and the atomic `shared` total (for the limit and `peak_memory`). `reserve()` spills the arena's own sink bin with the most blocks (max-heap) while the shared total is over `mem_limit` (soft limit). After `bds_write`, `stats.leaked_memory` must be 0; the unit tests assert this. Moving a leaf between arenas moves its `item.mem` between their `mem` counts without touching the shared total. Output blocks are charged to the shared total only, because the writer frees blocks that workers allocated.
+- **Parallel progress.** Before a task, a worker waits in `await_memory` until shared memory + `reserved` + the task's `need` fits the limit, unless its task is `par->head` (the one being written). The head never waits and `queue_output` never blocks, so there is no deadlock; keep it that way when changing the locking. The comment on `struct par` says which fields `par->mu` guards.
 - **Cleanup after errors.** The output walk clears a slot once its contents are written, and sets slots to sub-trie roots as they are built, so `free_subtree` from `walk_root`/`pending` releases exactly what is live.
 
 ## Tests
 
-`tests/unit_tests.c` compares sorter output with a qsort reference and checks stats; tests force specific paths via small options (`small_options()`: 63-byte keys, 4 KiB blocks, tiny memory). When changing `bds.c`, run `make test sanitize` locally and the Linux matrix above. `tests/cli_test.sh` (POSIX sh) checks the binary against `LC_ALL=C sort`.
+`tests/unit_tests.c` compares sorter output with a qsort reference and checks stats; tests force specific paths via small options (`small_options()`: 63-byte keys, 4 KiB blocks, tiny memory). `threads` and `write_error` cover the parallel path; `randomized` varies the thread count too. When changing `bds.c`, run `make test sanitize tsan` locally and the Linux matrix above. `tests/cli_test.sh` (POSIX sh) checks the binary against `LC_ALL=C sort`.

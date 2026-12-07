@@ -8,11 +8,13 @@
 #   SIZE      bytes of data per data set (default 256M; K, M, G suffixes)
 #   TYPES     data sets to run (default: all of gendata's)
 #   MEMORY    memory limit for both programs (default 1G)
+#   THREADS   threads for both programs (default 1): bdsort -j, and
+#             --parallel for GNU sort
 #   DATA_DIR  where generated data is kept between runs (default
 #             BUILD_DIR/bench-data); files are reused if present
 #   BDSORT_OPTS  extra options for bdsort
 #   SORT_OPTS    extra options for sort; with GNU sort the default is
-#             --parallel=1, so both programs use one thread
+#             --parallel=THREADS
 #   KEEP      set to 1 to keep the output files
 #
 set -euo pipefail
@@ -23,12 +25,13 @@ GENDATA=$BUILD/gendata
 SIZE=${SIZE:-256M}
 TYPES=${TYPES:-random genome words unique url records}
 MEMORY=${MEMORY:-1G}
+THREADS=${THREADS:-1}
 DATA_DIR=${DATA_DIR:-$BUILD/bench-data}
 BDSORT_OPTS=${BDSORT_OPTS:-}
 if [ -z "${SORT_OPTS+set}" ]; then
 	SORT_OPTS=""
 	if sort --version 2>/dev/null | grep -q GNU; then
-		SORT_OPTS="--parallel=1"
+		SORT_OPTS="--parallel=$THREADS"
 	fi
 fi
 export LC_ALL=C
@@ -50,7 +53,7 @@ mib_per_s() {
 
 echo "bdsort $("$BDSORT" --version | awk '{print $2}'), $(uname -sm)"
 echo "size $SIZE per data set, memory limit $MEMORY"
-echo "bdsort options: -S $MEMORY $BDSORT_OPTS"
+echo "bdsort options: -S $MEMORY -j $THREADS $BDSORT_OPTS"
 echo "sort options:   -S $MEMORY $SORT_OPTS"
 echo
 printf '%-8s %12s %10s %10s %10s %10s %10s %7s\n' \
@@ -68,7 +71,7 @@ for type in $TYPES; do
 	cat "$input" > /dev/null
 
 	# shellcheck disable=SC2086
-	t_bds=$(seconds "$BDSORT" -S "$MEMORY" -T "$WORK" $BDSORT_OPTS -o "$WORK/$type.bdsort" "$input")
+	t_bds=$(seconds "$BDSORT" -S "$MEMORY" -j "$THREADS" -T "$WORK" $BDSORT_OPTS -o "$WORK/$type.bdsort" "$input")
 	# shellcheck disable=SC2086
 	t_sort=$(seconds sort -S "$MEMORY" -T "$WORK" $SORT_OPTS -o "$WORK/$type.sort" "$input")
 

@@ -7,6 +7,8 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+/* macOS hides _SC_NPROCESSORS_ONLN (an extension) without this. */
+#define _DARWIN_C_SOURCE
 
 #include <errno.h>
 #include <getopt.h>
@@ -15,10 +17,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include "bdsort.h"
 
 static const char *program = "bdsort";
+
+/* Like sort(1): one thread per processor, up to 8. */
+static int default_threads(void) {
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	return n < 1 ? 1 : n > 8 ? 8 : (int)n;
+}
 
 static void usage(FILE *f) {
 	bds_options d;
@@ -35,6 +44,8 @@ static void usage(FILE *f) {
 	    "                         at most 4095)\n"
 	    "  -T, --temp-dir=DIR     directory for temporary files (default $TMPDIR\n"
 	    "                         or /tmp)\n"
+	    "  -j, --threads=N        threads for sorting and writing (default %d,\n"
+	    "                         the number of processors up to 8)\n"
 	    "  -v, --verbose          print statistics and timings to standard error\n"
 	    "      --cache=SIZE       CPU cache size to tune for (default %zuK)\n"
 	    "      --block=SIZE       I/O block and bucket buffer size (default %zuK)\n"
@@ -46,7 +57,8 @@ static void usage(FILE *f) {
 	    "\n"
 	    "SIZE may end in K, M, or G (powers of 1024).  Lines may contain any\n"
 	    "byte except NUL.  A missing newline at the end of a file is added.\n",
-	    program, d.memory_limit >> 20, d.max_key_length, d.cache_size >> 10,
+	    program, d.memory_limit >> 20, d.max_key_length, default_threads(),
+	    d.cache_size >> 10,
 	    d.block_size >> 10, d.max_temp_files, d.burst_level);
 }
 
@@ -114,6 +126,7 @@ static void print_stats(const bds_stats *st) {
 	    "sink bins       %zu\n"
 	    "sinks           %zu\n"
 	    "file bins       %zu\n"
+	    "threads         %d\n"
 	    "time read       %.3f s\n"
 	    "time insert     %.3f s\n"
 	    "time sort       %.3f s\n"
@@ -126,7 +139,7 @@ static void print_stats(const bds_stats *st) {
 	    (unsigned long long)st->bytes_out, (unsigned long long)st->temp_bytes,
 	    st->peak_memory, st->block_size, st->temp_file_limit, st->max_nodes,
 	    st->node_limit, st->max_vbins, st->max_sbins, st->max_sinks,
-	    st->max_fbins, st->read_time, st->insert_time, st->sort_time,
+	    st->max_fbins, st->threads, st->read_time, st->insert_time, st->sort_time,
 	    st->write_time, st->temp_write_time, st->temp_read_time,
 	    st->total_time, st->total_time > 0 ? mb / st->total_time : 0.0);
 	if (st->leaked_memory != 0) {
@@ -142,6 +155,7 @@ int main(int argc, char *argv[]) {
 		{"memory", required_argument, NULL, 'S'},
 		{"max-key", required_argument, NULL, 'k'},
 		{"temp-dir", required_argument, NULL, 'T'},
+		{"threads", required_argument, NULL, 'j'},
 		{"verbose", no_argument, NULL, 'v'},
 		{"cache", required_argument, NULL, OPT_CACHE},
 		{"block", required_argument, NULL, OPT_BLOCK},
@@ -157,7 +171,8 @@ int main(int argc, char *argv[]) {
 	int ch;
 
 	bds_options_init(&opt);
-	while ((ch = getopt_long(argc, argv, "o:S:k:T:vhV", longopts, NULL)) != -1) {
+	opt.threads = default_threads();
+	while ((ch = getopt_long(argc, argv, "o:S:k:T:j:vhV", longopts, NULL)) != -1) {
 		size_t size;
 		int n;
 		switch (ch) {
@@ -179,6 +194,12 @@ int main(int argc, char *argv[]) {
 			break;
 		case 'T':
 			opt.temp_dir = optarg;
+			break;
+		case 'j':
+			if (parse_int(optarg, &opt.threads) < 0 || opt.threads < 1) {
+				fprintf(stderr, "%s: invalid number of threads: %s\n", program, optarg);
+				return 2;
+			}
 			break;
 		case 'v':
 			verbose = 1;

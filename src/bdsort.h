@@ -38,6 +38,9 @@ typedef struct bds_options {
 	const char *temp_dir;
 	/* Byte that ends each key; '\n' by default.  Must not be 0. */
 	int delimiter;
+	/* Threads used to sort and format the output (1 to 256); 1 by default.
+	 * The output is the same for any number of threads. */
+	int threads;
 } bds_options;
 
 /* Counters and timings collected while sorting. */
@@ -56,7 +59,10 @@ typedef struct bds_stats {
 	size_t max_fbins;       /* most bins spilled to files at once */
 	size_t block_size;      /* block size actually used */
 	int temp_file_limit;    /* bucket limit actually used */
-	/* Seconds spent in each phase (wall clock). */
+	int threads;            /* threads that wrote the output */
+	/* Seconds spent in each phase (wall clock).  With several threads, the
+	 * times of the output phase are added up over the threads, so they may
+	 * exceed total_time, which is always wall clock. */
 	double read_time;       /* reading input */
 	double insert_time;     /* inserting keys into the trie and bins */
 	double sort_time;       /* traversing the trie and sorting bins */

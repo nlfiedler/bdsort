@@ -392,6 +392,12 @@ TEST(options_validation) {
 	bds_options_init(&opt);
 	opt.max_temp_files = 0;
 	CHECK(bds_new(&opt, err, sizeof err) == NULL);
+	bds_options_init(&opt);
+	opt.threads = 0;
+	CHECK(bds_new(&opt, err, sizeof err) == NULL);
+	CHECK(strstr(err, "threads") != NULL);
+	opt.threads = 257;
+	CHECK(bds_new(&opt, err, sizeof err) == NULL);
 }
 
 TEST(empty_input) {
@@ -723,6 +729,64 @@ TEST(single_bucket) {
 	free(b.data);
 }
 
+TEST(threads) {
+	/* Every number of threads writes the same output as one. */
+	static const int counts[] = {2, 3, 8};
+	bds_options opt;
+	buffer data[6];
+	data[0] = gen_random(21, 100000, 'a', 'z', 0, 30, '\n');
+	data[1] = gen_duplicates(22, 100000, 300, 15);
+	data[2] = gen_prefixed(23, 50000, "http://www.example.com/", 30);
+	data[3] = gen_random(24, 30000, 1, 255, 0, 63, '\n');
+	data[4] = from_string("only\n");
+	data[5] = (buffer){0};
+	for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++) {
+		for (size_t j = 0; j < 6; j++) {
+			bds_stats st;
+			/* Small blocks and memory: many tasks, spilling. */
+			small_options(&opt);
+			opt.threads = counts[i];
+			CHECK(sort_one(&opt, &data[j], &st));
+			CHECK(st.threads <= counts[i]);
+			CHECK(j == 5 || st.threads >= 1);
+			/* Defaults: few tasks, all in memory. */
+			bds_options_init(&opt);
+			opt.threads = counts[i];
+			CHECK(sort_one(&opt, &data[j], NULL));
+		}
+	}
+	small_options(&opt);
+	opt.threads = 4;
+	bds_stats st;
+	CHECK(sort_one(&opt, &data[0], &st));
+	CHECK_EQ_SIZE((size_t)st.threads, 4);
+	CHECK(st.max_fbins > 0);
+	for (size_t j = 0; j < 6; j++) {
+		free(data[j].data);
+	}
+}
+
+TEST(write_error) {
+	/* A stream that cannot be written: the error is reported and, with
+	 * threads, the workers are stopped and everything is released. */
+	buffer b = gen_random(25, 100000, 'a', 'z', 0, 30, '\n');
+	for (int threads = 1; threads <= 4; threads += 3) {
+		bds_options opt;
+		small_options(&opt);
+		opt.threads = threads;
+		bds_sorter *s = bds_new(&opt, NULL, 0);
+		CHECK(s != NULL);
+		CHECK(bds_add_buffer(s, b.data, b.len) == 0);
+		FILE *ro = fopen("/dev/null", "r");
+		CHECK(ro != NULL);
+		CHECK(bds_write(s, ro) < 0);
+		CHECK(strstr(bds_error(s), "writing output") != NULL);
+		fclose(ro);
+		bds_free(s);
+	}
+	free(b.data);
+}
+
 /* Random options and data; each run is reproducible from its seed. */
 TEST(randomized) {
 	for (uint64_t seed = 1; seed <= 60; seed++) {
@@ -753,6 +817,7 @@ TEST(randomized) {
 			b = gen_prefixed(seed, nkeys, "pre", maxlen > 3 ? maxlen - 3 : 0);
 			break;
 		}
+		opt.threads = 1 + (int)(seed % 8);
 		if (!sort_one(&opt, &b, NULL)) {
 			fprintf(stderr, "randomized: seed %llu failed\n", (unsigned long long)seed);
 			CHECK(0);
@@ -796,6 +861,8 @@ int main(int argc, char *argv[]) {
 	RUN(many_duplicates);
 	RUN(max_length_keys_with_small_blocks);
 	RUN(single_bucket);
+	RUN(threads);
+	RUN(write_error);
 	RUN(randomized);
 	return TEST_SUMMARY();
 }
