@@ -6,7 +6,7 @@ as `LC_ALL=C sort`, and it handles inputs much larger than memory by spilling bu
 temporary files.
 
 On generated data sets of 256 MiB it runs 2.8 to 8.8 times faster than GNU `sort` when both
-use one thread, and 3.4 to 9.2 times faster when both use eight (see
+use one thread, and 7 to 22 times faster when both use eight (see
 [Performance](#performance)).
 
 ## How it works
@@ -38,13 +38,20 @@ sort:
 This means the input is read once, written to temporary files at most once (when it doesn't
 fit in memory), and read back once. No merge passes are needed.
 
-With several threads (`-j`), step 3 runs in parallel. The finished trie is cut into tasks in
-output order, each a run of bins holding at least a block of keys. Worker threads take tasks
-in turn and sort them independently, each with its own trie nodes, bins, and buffers, so they
-share nothing but a count of memory in use. The calling thread writes the tasks' output in
-order as it becomes ready. A worker waits before starting a task when the memory it needs
-would go over the limit. The task currently being written never waits, so work always moves
-forward. Reading the input still uses one thread.
+With several threads (`-j`), every step runs in parallel. Each thread works in its own *arena*
+of trie nodes, bins, and buffers, so threads share nothing but a count of memory in use:
+
+- **Loading.** The calling thread reads the input and cuts it into blocks that end at a line
+  break. Loader threads take blocks in turn, check them, and insert their lines into a trie of
+  their own. Blocks are numbered, so an error reports the same line number as with one thread.
+- **Merging.** The loaders' tries are walked together in byte order. Where all of them have a
+  node, the walk goes down into it. Where they differ, everything below that point becomes one
+  piece of work, to be rebuilt as a single sub-trie.
+- **Output.** The work is cut into tasks in output order, each holding at least a block of
+  keys. Worker threads take tasks in turn and sort them independently, and the calling thread
+  writes their output in order as it becomes ready. A worker waits before starting a task when
+  the memory it needs would go over the limit. The task currently being written never waits,
+  so work always moves forward.
 
 The source is in `src/bds.c`, and the comment at the top of that file explains the details.
 
@@ -92,9 +99,9 @@ Things to know:
   in the tests so far, with any number of threads.
 - Temporary files are deleted as soon as they are created, so they never outlive the
   process, even if it is killed.
-- The output is the same for any number of threads. Threads help most when the data fits in
-  memory. When it doesn't, the memory limit leaves room for only a few tasks at a time, so
-  more than 2 to 4 threads gain little.
+- The output, and any error message, is the same for any number of threads. Threads help
+  most when the data fits in memory. When it doesn't, the memory limit leaves room for only a
+  few output tasks at a time, so more than about 4 threads gain little.
 
 ## Requirements
 
@@ -122,8 +129,9 @@ The tests are in two parts:
   empty, duplicate-heavy, long shared prefixes, all byte values, CRLF line endings, missing
   final newlines, and others. It also uses option settings that force each internal code
   path (bursting, sink bins, spilling to files, reloading oversized bins), and finishes with
-  randomized runs. The thread tests check that 2, 3, and 8 threads produce the same output as
-  one, and that a write error stops all the threads cleanly. Each test also checks that all
+  randomized runs. The thread tests check that 2, 3, and 8 threads produce the same output and
+  the same error messages (with the same line numbers) as one, and that a write error stops
+  all the threads cleanly. Each test also checks that all
   memory was released. To run only some tests, name them:
   `build/unit_tests tiny_cache spill_to_temp_files`.
 - `tests/cli_test.sh` runs the `bdsort` command against `LC_ALL=C sort` on every generated data
@@ -160,20 +168,20 @@ input files cached. Times are in seconds.
 
 | Data set | bdsort, 1 thread | sort, 1 thread | Speedup | bdsort, 8 threads | sort, 8 threads | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| random | 1.45 | 7.64 | 5.3× | 0.51 | 3.91 | 7.6× |
-| genome | 0.76 | 6.48 | 8.6× | 0.33 | 3.05 | 9.2× |
-| words | 1.17 | 10.29 | 8.8× | 0.74 | 4.25 | 5.7× |
-| unique | 1.37 | 7.23 | 5.3× | 0.43 | 3.65 | 8.5× |
-| url | 0.74 | 2.54 | 3.4× | 0.33 | 1.55 | 4.6× |
-| records | 0.34 | 0.93 | 2.8× | 0.15 | 0.50 | 3.4× |
+| random | 1.45 | 7.64 | 5.3× | 0.24 | 3.93 | 16.3× |
+| genome | 0.76 | 6.48 | 8.6× | 0.14 | 3.07 | 21.6× |
+| words | 1.17 | 10.29 | 8.8× | 0.21 | 4.24 | 20.2× |
+| unique | 1.37 | 7.23 | 5.3× | 0.21 | 3.61 | 17.2× |
+| url | 0.74 | 2.54 | 3.4× | 0.13 | 1.53 | 11.6× |
+| records | 0.34 | 0.93 | 2.8× | 0.07 | 0.50 | 6.9× |
 
-With eight threads, `bdsort` spends most of its time reading the input and building the
-trie, which still uses one thread. That is why `words`, whose many duplicates make that step
-the slowest, gains least.
+Eight threads make `bdsort` 4.5 to 6 times faster than one. Sorted input works as well as
+random input.
 
 With 2 GiB inputs and a 256 MiB memory limit on one thread, `bdsort` was 4.6 to 8.7 times
-faster (random: 13.7 s against 67.8 s). With 1 GiB of `random` and a 128 MiB limit, two to four
-threads cut the time from 6.9 s to 4.5 s, with the same peak memory as one thread.
+faster (random: 13.7 s against 67.8 s). With 1 GiB of `random` and a 128 MiB limit, four
+threads cut the time from 6.3 s to 2.8 s, using about the same peak memory as one thread
+(146 to 174 MB, against 148 MB).
 
 ## Development container
 

@@ -441,6 +441,8 @@ TEST(multiple_inputs) {
 	 * into the first line of the second input. */
 	buffer in[3] = {from_string("m\nz\nx"), from_string("y\na\n"), from_string("")};
 	CHECK(sort_matches(&opt, in, 3, NULL));
+	opt.threads = 4;
+	CHECK(sort_matches(&opt, in, 3, NULL));
 	for (int i = 0; i < 3; i++) {
 		free(in[i].data);
 	}
@@ -766,6 +768,76 @@ TEST(threads) {
 	}
 }
 
+/* `n` numbered lines; line `bad` (from 1) is replaced by the `bad_len`
+ * bytes at `bad_line`, which should end with a newline. */
+static buffer numbered_lines(size_t n, size_t bad, const char *bad_line, size_t bad_len) {
+	buffer b = {0};
+	char text[64];
+	for (size_t i = 1; i <= n; i++) {
+		if (i == bad) {
+			buf_put(&b, bad_line, bad_len);
+		} else {
+			snprintf(text, sizeof text, "key %zu\n", i * 7919 % 100003);
+			buf_put(&b, text, strlen(text));
+		}
+	}
+	return b;
+}
+
+/* Expect adding the inputs to fail with a message containing `want`. */
+static int add_fails_with(const bds_options *opt, buffer *in, int n, const char *want) {
+	bds_sorter *s = bds_new(opt, NULL, 0);
+	int failed = 0;
+	for (int i = 0; i < n && !failed; i++) {
+		failed = bds_add_buffer(s, in[i].data, in[i].len) < 0;
+	}
+	int ok = failed && strstr(bds_error(s), want) != NULL;
+	if (!ok) {
+		fprintf(stderr, "threads %d: got \"%s\", want \"%s\"\n", opt->threads,
+		        bds_error(s), want);
+	}
+	bds_free(s);
+	return ok;
+}
+
+TEST(threads_input_errors) {
+	/* Errors are reported as if the input were read in order, with the
+	 * same line numbers for any number of threads. */
+	char long_line[80];
+	memset(long_line, 'x', 70);
+	strcpy(long_line + 70, "\n");
+	for (int threads = 1; threads <= 8; threads += 7) {
+		bds_options opt;
+		small_options(&opt);
+		opt.threads = threads;
+		size_t ll = strlen(long_line);
+		buffer b = numbered_lines(20000, 15001, long_line, ll);
+		CHECK(add_fails_with(&opt, &b, 1, "line 15001 is longer"));
+		/* Two errors far apart: the first one wins. */
+		buffer two_errors = numbered_lines(20000, 301, long_line, ll);
+		buf_put(&two_errors, b.data, b.len);
+		CHECK(add_fails_with(&opt, &two_errors, 1, "line 301 is longer"));
+		free(two_errors.data);
+		free(b.data);
+		/* A NUL byte before a long line. */
+		b = numbered_lines(20000, 19000, "x\0y\n", 4);
+		buf_put(&b, long_line, ll);
+		CHECK(add_fails_with(&opt, &b, 1, "NUL"));
+		free(b.data);
+		/* At the very end, without a newline. */
+		b = numbered_lines(20000, 0, "", 0);
+		buf_put(&b, long_line, 70);
+		CHECK(add_fails_with(&opt, &b, 1, "line 20001 is longer"));
+		free(b.data);
+		/* Line numbers continue across inputs. */
+		buffer two[2] = {numbered_lines(5000, 0, "", 0),
+		                 numbered_lines(9000, 8000, long_line, ll)};
+		CHECK(add_fails_with(&opt, two, 2, "line 13000 is longer"));
+		free(two[0].data);
+		free(two[1].data);
+	}
+}
+
 TEST(write_error) {
 	/* A stream that cannot be written: the error is reported and, with
 	 * threads, the workers are stopped and everything is released. */
@@ -862,6 +934,7 @@ int main(int argc, char *argv[]) {
 	RUN(max_length_keys_with_small_blocks);
 	RUN(single_bucket);
 	RUN(threads);
+	RUN(threads_input_errors);
 	RUN(write_error);
 	RUN(randomized);
 	return TEST_SUMMARY();

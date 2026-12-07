@@ -90,8 +90,11 @@ typedef struct sink {
 
 /* Sink bins and file bins. */
 typedef struct bin {
-	uchar *buf;          /* active block (sink_size bytes allocated) */
+	uchar *buf;          /* active block: block + pad bytes in a sink bin,
+	                        fbuf + pad in a file bin */
 	uchar *ap;           /* append position in buf */
+	uchar *lim;          /* buf + block, or buf + fbuf: full beyond this */
+	uint64_t file_bytes; /* written to the temporary file */
 	uint64_t count;      /* number of strings in the bin */
 	size_t nblocks;      /* full blocks held; orders the spill heap */
 	size_t heap_index;   /* position in the spill heap, if in memory */
@@ -116,9 +119,11 @@ typedef struct config {
 	size_t sink_size;    /* block + pad */
 	size_t level_size[MAX_LEVELS];
 	uint32_t max_level;  /* level_size[max_level] == block */
+	uint32_t spill_level; /* vbins this large may be spilled to files */
 	uint32_t burst_level;
 	size_t max_count;    /* largest bin sorted directly by mkqsort */
 	size_t file_limit;   /* bucket limit (TFLIM in the original) */
+	size_t fbuf;         /* capacity of a file bin's buffer */
 	size_t mem_limit;    /* memory limit for the whole sorter */
 	size_t node_limit;   /* bursting stops at this many nodes */
 	size_t node_capacity;
@@ -136,6 +141,7 @@ typedef struct shared {
 
 typedef struct par par;
 typedef struct oblock oblock;
+typedef struct loadq loadq;
 
 /*
  * Everything one thread needs to load keys into a trie or to write a trie
@@ -168,6 +174,7 @@ typedef struct arena {
 	node *root;          /* trie being loaded */
 	node *walk_root;     /* trie being written */
 	node *pending;       /* sub-trie being built from a bin */
+	node *staging;       /* worker: holds leaves taken from other arenas */
 	uchar *ibuf;         /* input: pad bytes of carry space + a block */
 	size_t carry;        /* bytes of an incomplete key before ibuf + pad */
 	uchar *prefix;       /* output: bytes leading to the current node */
@@ -176,6 +183,8 @@ typedef struct arena {
 	uchar *obuf;         /* output buffer: block + pad bytes */
 	size_t olen;
 	FILE *out;           /* where flush_output writes; NULL in a worker */
+
+	loadq *lq;           /* input loaders only (see "Parallel input") */
 
 	/* Output workers only (see "Parallel output"). */
 	par *par;
@@ -191,7 +200,8 @@ typedef struct arena {
 struct bds_sorter {
 	config cfg;
 	shared *sh;          /* allocated separately so const sorters can read it */
-	arena *main;         /* loads all input; writes output if single-threaded */
+	arena *main;         /* loads all input if single-threaded */
+	loadq *lq;           /* the input loaders, if several threads */
 	int written;
 	char err[256];       /* misuse of the API; arena errors are separate */
 };
@@ -342,6 +352,11 @@ static inline int is_bin(const arena *a, const void *p) {
 	       addr < (uintptr_t)(a->bins + a->cfg.bin_capacity);
 }
 
+/* Bytes allocated for a bin's active block. */
+static size_t bin_buf_size(const arena *a, const bin *b) {
+	return (b->fd >= 0 ? a->cfg.fbuf : a->cfg.block) + a->cfg.pad;
+}
+
 static node *node_new(arena *a) {
 	if (a->node_count == a->cfg.node_capacity) {
 		fail(a, "out of trie nodes");
@@ -438,22 +453,37 @@ static int spill(arena *a, bin *b) {
 		return -1;
 	}
 	heap_remove(a, b);
-	b->fd = fd;
 	a->sbins--;
 	a->fbins++;
 	note_counts(a);
 	for (sink *k = b->head, *next; k != NULL; k = next) {
 		next = k->next;
 		if (write_all(a, fd, k->buf, a->cfg.block) < 0) {
+			close(fd);
 			return -1;
 		}
 		a->st.temp_bytes += a->cfg.block;
+		b->file_bytes += a->cfg.block;
 		mem_free(a, k->buf, a->cfg.sink_size);
 		mem_free(a, k, sizeof *k);
 		a->sinks--;
 		b->head = next;
 	}
 	b->tail = NULL;
+	/* Write the active block too, and switch to a file bin's buffer. */
+	size_t used = (size_t)(b->ap - b->buf);
+	uchar *buf = write_all(a, fd, b->buf, used) < 0 ? NULL
+	             : mem_alloc(a, a->cfg.fbuf + a->cfg.pad);
+	if (buf == NULL) {
+		close(fd);
+		return -1;
+	}
+	a->st.temp_bytes += used;
+	b->file_bytes += used;
+	mem_free(a, b->buf, a->cfg.sink_size);
+	b->buf = b->ap = buf;
+	b->lim = buf + a->cfg.fbuf;
+	b->fd = fd;
 	phase(a, prev);
 	return 0;
 }
@@ -495,6 +525,7 @@ static bin *make_sink_bin(arena *a, uchar *base, uchar *limit, uchar *end,
 	memcpy(buf, limit, over);
 	b->buf = buf;
 	b->ap = buf + over;
+	b->lim = buf + a->cfg.block;
 	b->count = count;
 	a->vbins--;
 	a->sbins++;
@@ -506,10 +537,10 @@ static bin *make_sink_bin(arena *a, uchar *base, uchar *limit, uchar *end,
 
 /* A sink or file bin's active block overflowed at `end` (bdsGroBin). */
 static int bin_overflow(arena *a, bin *b, uchar *end) {
-	uchar *limit = b->buf + a->cfg.block;
+	uchar *limit = b->lim;
 	size_t over = (size_t)(end - limit);
-	b->nblocks++;
 	if (b->fd < 0) {
+		b->nblocks++;
 		sink *k = mem_alloc(a, sizeof *k);
 		uchar *buf = mem_alloc(a, a->cfg.sink_size);
 		if (k == NULL || buf == NULL) {
@@ -524,13 +555,15 @@ static int bin_overflow(arena *a, bin *b, uchar *end) {
 		memcpy(buf, limit, over);
 		b->buf = buf;
 		b->ap = buf + over;
+		b->lim = buf + a->cfg.block;
 		heap_up(a, b->heap_index);
 	} else {
 		enum phase prev = phase(a, PH_TEMP_WRITE);
-		if (write_all(a, b->fd, b->buf, a->cfg.block) < 0) {
+		if (write_all(a, b->fd, b->buf, a->cfg.fbuf) < 0) {
 			return -1;
 		}
-		a->st.temp_bytes += a->cfg.block;
+		a->st.temp_bytes += a->cfg.fbuf;
+		b->file_bytes += a->cfg.fbuf;
 		memmove(b->buf, limit, over);
 		b->ap = b->buf + over;
 		phase(a, prev);
@@ -575,6 +608,46 @@ static uchar *vbin_grow(arena *a, vbin_hdr *h, uchar *end) {
 	h->base = buf;
 	h->level++;
 	return buf + used;
+}
+
+static int over_limit(const arena *a, size_t need) {
+	return atomic_load_explicit(&a->sh->mem, memory_order_relaxed) + need > a->cfg.mem_limit;
+}
+
+/*
+ * Write the strings [h->base, end) of a full vbin to a new temporary file
+ * and return a file bin for them, freeing the vbin.  Used when the vbin
+ * should grow but memory is short.  Returns NULL on error, with the vbin
+ * still valid.
+ */
+static bin *vbin_spill(arena *a, const vbin_hdr *h, uchar *end) {
+	enum phase prev = phase(a, PH_TEMP_WRITE);
+	size_t used = (size_t)(end - h->base);
+	int fd = temp_file(a);
+	if (fd < 0) {
+		return NULL;
+	}
+	bin *b = bin_new(a);
+	uchar *buf = b == NULL ? NULL : mem_alloc(a, a->cfg.fbuf + a->cfg.pad);
+	if (buf == NULL || write_all(a, fd, h->base, used) < 0) {
+		if (b != NULL) {
+			mem_free(a, buf, a->cfg.fbuf + a->cfg.pad);
+			bin_free(a, b);
+		}
+		close(fd);
+		return NULL;
+	}
+	a->st.temp_bytes += used;
+	b->file_bytes = used;
+	b->fd = fd;
+	b->buf = b->ap = buf;
+	b->lim = buf + a->cfg.fbuf;
+	b->count = h->count;
+	vbin_free(a, h->base, h->level);
+	a->fbins++;
+	note_counts(a);
+	phase(a, prev);
+	return b;
 }
 
 /*
@@ -689,7 +762,7 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 			}
 			*t++ = 0;
 			bn->count++;
-			if (t > bn->buf + a->cfg.block) {
+			if (t > bn->lim) {
 				if (bin_overflow(a, bn, t) < 0) {
 					return -1;
 				}
@@ -728,6 +801,23 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 					a->trie_bytes += (uint64_t)(b - key);
 					continue;
 				}
+				/* A large vbin that cannot grow within the memory limit,
+				 * even after spilling sink bins, goes to a file. */
+				size_t grown = a->cfg.level_size[h.level + 1] + a->cfg.pad;
+				if (h.level >= a->cfg.spill_level && over_limit(a, grown)) {
+					if (reserve(a, grown) < 0) {
+						return -1;
+					}
+					if (over_limit(a, grown)) {
+						bin *bn = vbin_spill(a, &h, t);
+						if (bn == NULL) {
+							return -1;
+						}
+						nd->slot[slot] = bn;
+						a->trie_bytes += (uint64_t)(b - key);
+						continue;
+					}
+				}
 				if ((t = vbin_grow(a, &h, t)) == NULL) {
 					return -1;
 				}
@@ -745,12 +835,64 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 /* ---------------------------------------------------------------------- */
 
 /*
- * Insert the NUL-terminated strings in [p, q) into the trie below rt.  A
- * string may be split between consecutive chunks; its first part is kept in
- * a->carry_buf between calls.
+ * Insert the NUL-terminated strings in [p, q), each preceded by r[0..rlen),
+ * into the trie below rt.  With a prefix, the keys are put together in
+ * a->ibuf first.
  */
-static int reload_chunk(arena *a, node *rt, size_t *clen,
-                        const uchar *p, const uchar *q) {
+static int insert_prefixed(arena *a, node *rt, const uchar *r, size_t rlen,
+                           const uchar *p, const uchar *q) {
+	if (rlen == 0) {
+		return insert_keys(a, rt, p, q, 0, 0);
+	}
+	uchar *buf = a->ibuf;
+	size_t len = 0;
+	while (p < q) {
+		size_t n = strlen((const char *)p) + 1;
+		if (len + rlen + n > a->cfg.block) {
+			if (insert_keys(a, rt, buf, buf + len, 0, 0) < 0) {
+				return -1;
+			}
+			len = 0;
+		}
+		memcpy(buf + len, r, rlen);
+		memcpy(buf + len + rlen, p, n);
+		len += rlen + n;
+		p += n;
+	}
+	return len > 0 ? insert_keys(a, rt, buf, buf + len, 0, 0) : 0;
+}
+
+/* Insert the key r[0..rlen) `count` times into the trie below rt. */
+static int insert_repeated(arena *a, node *rt, const uchar *r, size_t rlen,
+                           uint64_t count) {
+	if (rlen == 0) {
+		rt->nulls += count;
+		return 0;
+	}
+	uchar *buf = a->ibuf;
+	size_t per = a->cfg.block / (rlen + 1);
+	size_t fill = count < per ? (size_t)count : per;
+	for (size_t i = 0; i < fill; i++) {
+		memcpy(buf + i * (rlen + 1), r, rlen);
+		buf[i * (rlen + 1) + rlen] = 0;
+	}
+	while (count > 0) {
+		size_t n = count < fill ? (size_t)count : fill;
+		if (insert_keys(a, rt, buf, buf + n * (rlen + 1), 0, 0) < 0) {
+			return -1;
+		}
+		count -= n;
+	}
+	return 0;
+}
+
+/*
+ * Insert the NUL-terminated strings in [p, q), each preceded by r[0..rlen),
+ * into the trie below rt.  A string may be split between consecutive chunks;
+ * its first part is kept in a->carry_buf between calls.
+ */
+static int reload_chunk(arena *a, node *rt, const uchar *r, size_t rlen,
+                        size_t *clen, const uchar *p, const uchar *q) {
 	uchar *carry = a->carry_buf;
 	if (*clen > 0) {
 		const uchar *z = memchr(p, 0, (size_t)(q - p));
@@ -763,7 +905,7 @@ static int reload_chunk(arena *a, node *rt, size_t *clen,
 		if (z == NULL) {
 			return 0;
 		}
-		if (insert_keys(a, rt, carry, carry + *clen, 0, 0) < 0) {
+		if (insert_prefixed(a, rt, r, rlen, carry, carry + *clen) < 0) {
 			return -1;
 		}
 		*clen = 0;
@@ -773,7 +915,7 @@ static int reload_chunk(arena *a, node *rt, size_t *clen,
 	while (last > p && last[-1] != 0) {
 		last--;
 	}
-	if (last > p && insert_keys(a, rt, p, last, 0, 0) < 0) {
+	if (last > p && insert_prefixed(a, rt, r, rlen, p, last) < 0) {
 		return -1;
 	}
 	size_t tail = (size_t)(q - last);
@@ -803,24 +945,20 @@ static ssize_t read_full(int fd, uchar *buf, size_t n) {
 	return (ssize_t)got;
 }
 
-/* Build a sub-trie from the strings of a sink or file bin, then release the
- * bin (bdsAddSink and bdsAddTFile). */
-static node *reload_bin(arena *a, bin *b) {
-	node *rt = node_new(a);
-	if (rt == NULL) {
-		return NULL;
-	}
-	a->pending = rt;
-	a->trie_bytes = 0;
+/* Insert the strings of a sink or file bin, each preceded by r[0..rlen),
+ * into the trie below rt, then release the bin (bdsAddSink and
+ * bdsAddTFile).  Returns 0, or -1 with the bin still valid but partly used. */
+static int load_bin(arena *a, node *rt, bin *b, const uchar *r, size_t rlen) {
 	size_t clen = 0;
+	size_t bufsize = bin_buf_size(a, b);
 	if (b->fd < 0) {
 		phase(a, PH_INSERT);
 		heap_remove(a, b);
 		a->sbins--;
 		for (sink *k = b->head, *next; k != NULL; k = next) {
 			next = k->next;
-			if (reload_chunk(a, rt, &clen, k->buf, k->buf + a->cfg.block) < 0) {
-				return NULL;
+			if (reload_chunk(a, rt, r, rlen, &clen, k->buf, k->buf + a->cfg.block) < 0) {
+				return -1;
 			}
 			mem_free(a, k->buf, a->cfg.sink_size);
 			mem_free(a, k, sizeof *k);
@@ -828,34 +966,34 @@ static node *reload_bin(arena *a, bin *b) {
 			b->head = next;
 		}
 		b->tail = NULL;
-		if (reload_chunk(a, rt, &clen, b->buf, b->ap) < 0) {
-			return NULL;
+		if (reload_chunk(a, rt, r, rlen, &clen, b->buf, b->ap) < 0) {
+			return -1;
 		}
 	} else {
 		phase(a, PH_TEMP_WRITE);
 		if (write_all(a, b->fd, b->buf, (size_t)(b->ap - b->buf)) < 0) {
-			return NULL;
+			return -1;
 		}
 		a->st.temp_bytes += (uint64_t)(b->ap - b->buf);
 		if (lseek(b->fd, 0, SEEK_SET) < 0) {
 			char eb[128];
 			fail(a, "rewinding temporary file: %s", errmsg(errno, eb, sizeof eb));
-			return NULL;
+			return -1;
 		}
 		for (;;) {
 			phase(a, PH_TEMP_READ);
-			ssize_t n = read_full(b->fd, b->buf, a->cfg.block);
+			ssize_t n = read_full(b->fd, b->buf, a->cfg.fbuf);
 			if (n < 0) {
 				char eb[128];
 				fail(a, "reading temporary file: %s", errmsg(errno, eb, sizeof eb));
-				return NULL;
+				return -1;
 			}
 			if (n == 0) {
 				break;
 			}
 			phase(a, PH_INSERT);
-			if (reload_chunk(a, rt, &clen, b->buf, b->buf + n) < 0) {
-				return NULL;
+			if (reload_chunk(a, rt, r, rlen, &clen, b->buf, b->buf + n) < 0) {
+				return -1;
 			}
 		}
 		close(b->fd);
@@ -864,10 +1002,25 @@ static node *reload_bin(arena *a, bin *b) {
 	}
 	if (clen != 0) {
 		fail(a, "internal error: bin ends inside a string");
+		return -1;
+	}
+	mem_free(a, b->buf, bufsize);
+	bin_free(a, b);
+	return 0;
+}
+
+/* Build a sub-trie from the strings of a sink or file bin, then release the
+ * bin. */
+static node *reload_bin(arena *a, bin *b) {
+	node *rt = node_new(a);
+	if (rt == NULL) {
 		return NULL;
 	}
-	mem_free(a, b->buf, a->cfg.sink_size);
-	bin_free(a, b);
+	a->pending = rt;
+	a->trie_bytes = 0;
+	if (load_bin(a, rt, b, NULL, 0) < 0) {
+		return NULL;
+	}
 	a->pending = NULL;
 	return rt;
 }
@@ -1220,6 +1373,10 @@ static const char *config_init(config *c, const bds_options *opt) {
 	}
 	c->level_size[lv] = c->block;
 	c->max_level = lv;
+	c->spill_level = 0;
+	while (c->level_size[c->spill_level] < c->block / 8) {
+		c->spill_level++;
+	}
 	c->burst_level = (uint32_t)opt->burst_level;
 	if (c->burst_level >= c->max_level) {
 		c->burst_level = c->max_level - 1;
@@ -1232,11 +1389,28 @@ static const char *config_init(config *c, const bds_options *opt) {
 	struct rlimit rl;
 	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
 		size_t avail = rl.rlim_cur > 64 ? (size_t)rl.rlim_cur - 64 : 8;
+		/* With threads, every loader and output worker has buckets of its
+		 * own, and loaders' file bins stay open while workers spill. */
+		if (opt->threads > 1) {
+			avail /= 2 * (size_t)opt->threads;
+			if (avail < 8) {
+				avail = 8;
+			}
+		}
 		if (file_limit > avail) {
 			file_limit = avail;
 		}
 	}
 	c->file_limit = file_limit;
+	/* A file bin only collects keys to write, so a small buffer will do;
+	 * there may be many (one set per loader thread). */
+	c->fbuf = (size_t)64 << 10;
+	if (c->fbuf < 2 * c->pad) {
+		c->fbuf = 2 * c->pad;
+	}
+	if (c->fbuf > c->block) {
+		c->fbuf = c->block;
+	}
 
 	/*
 	 * The trie nodes and the bin records should fit in the cache.  The
@@ -1287,10 +1461,10 @@ static void free_subtree(arena *a, node *nd) {
 				mem_free(a, k->buf, a->cfg.sink_size);
 				mem_free(a, k, sizeof *k);
 			}
+			mem_free(a, b->buf, bin_buf_size(a, b));
 			if (b->fd >= 0) {
 				close(b->fd);
 			}
-			mem_free(a, b->buf, a->cfg.sink_size);
 		} else {
 			vbin_hdr h;
 			memcpy(&h, v, sizeof h);
@@ -1312,6 +1486,9 @@ static void arena_free(arena *a) {
 	if (a->pending != NULL) {
 		free_subtree(a, a->pending);
 	}
+	if (a->staging != NULL) {
+		free_subtree(a, a->staging);
+	}
 	mem_free(a, a->ibuf, a->cfg.pad + a->cfg.block + 1);
 	mem_free(a, a->obuf, a->cfg.block + a->cfg.pad);
 	mem_free(a, a->prefix, a->cfg.pad);
@@ -1325,9 +1502,13 @@ static void arena_free(arena *a) {
 	free(a);
 }
 
-/* Create an arena with an empty trie; `input` if it will read input (and
- * write output with flush_output), as opposed to a worker. */
-static arena *arena_new(const config *cfg, shared *sh, int input) {
+/* Which buffers an arena needs: the main arena reads input into ibuf and
+ * writes output from obuf; output workers use ibuf as scratch space and
+ * write into output blocks; input loaders are given their input. */
+enum { ARENA_IBUF = 1, ARENA_OBUF = 2 };
+
+/* Create an arena with an empty trie. */
+static arena *arena_new(const config *cfg, shared *sh, int bufs) {
 	arena *a = calloc(1, sizeof *a);
 	if (a == NULL) {
 		return NULL;
@@ -1353,9 +1534,9 @@ static arena *arena_new(const config *cfg, shared *sh, int input) {
 		}
 	}
 
-	/* Workers use output blocks, not obuf. */
-	if (input && ((a->ibuf = mem_alloc(a, cfg->pad + cfg->block + 1)) == NULL ||
-	              (a->obuf = mem_alloc(a, cfg->block + cfg->pad)) == NULL)) {
+	if (((bufs & ARENA_IBUF) &&
+	     (a->ibuf = mem_alloc(a, cfg->pad + cfg->block + 1)) == NULL) ||
+	    ((bufs & ARENA_OBUF) && (a->obuf = mem_alloc(a, cfg->block + cfg->pad)) == NULL)) {
 		arena_free(a);
 		return NULL;
 	}
@@ -1378,17 +1559,422 @@ static arena *arena_new(const config *cfg, shared *sh, int input) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* Parallel input                                                         */
+/* ---------------------------------------------------------------------- */
+
+/*
+ * With several threads, the calling thread only reads.  It cuts the input
+ * into chunks of a block that end at a delimiter (the incomplete key at the
+ * end moves to the next chunk) and queues them.  Loader threads take chunks
+ * in turn, check their keys, and insert them into tries of their own, one
+ * per loader arena; bds_write merges the tries (see "Parallel output").
+ *
+ * Chunks are numbered so that errors come out as if the input had been
+ * loaded in order: the error in the earliest chunk wins, and its line
+ * number counts the keys of all the chunks before it.  Loaders always
+ * finish the chunks before an error, so those counts are known.
+ */
+
+typedef struct chunk {
+	struct chunk *next;
+	size_t seq;
+	size_t start, end;   /* complete keys at buf[start..end) */
+	int long_tail;       /* followed by a key that is too long */
+	uchar buf[];         /* pad + block + 1 bytes */
+} chunk;
+
+enum { LOAD_OK, LOAD_NUL, LOAD_LONG, LOAD_OTHER };
+
+struct loadq {
+	/* mu guards everything here but `failed` and the loaders' arenas;
+	 * cv signals any change. */
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	chunk *head, *tail;  /* chunks waiting for a loader */
+	chunk *spare;        /* chunks not in use */
+	size_t nchunks;      /* chunks allocated */
+	size_t max_chunks;
+	size_t outstanding;  /* chunks queued or being loaded */
+	size_t next_seq;
+	int closing;         /* loaders should exit */
+	uint64_t *counts;    /* keys in each chunk, by number */
+	size_t counts_cap;
+	atomic_int failed;
+	size_t err_seq;      /* the earliest chunk with an error */
+	int err_kind;
+	uint64_t err_line;   /* LOAD_LONG: the line within that chunk */
+	char err[256];       /* LOAD_OTHER: the message */
+	size_t chunk_bytes;
+	shared *sh;
+	/* Owned by the calling thread. */
+	arena *loaders[256];
+	pthread_t threads[256];
+	size_t nloaders;
+	int stopped;         /* the loader threads have exited */
+	uchar *carry;        /* an incomplete key waiting for the next chunk */
+	size_t carry_len;
+};
+
+/* Check the keys in [p, q), each ending with the delimiter, counting the
+ * good ones before any bad one. */
+static int check_chunk(const config *c, const uchar *p, const uchar *q, uint64_t *n) {
+	*n = 0;
+	if (memchr(p, 0, (size_t)(q - p)) != NULL) {
+		return LOAD_NUL;
+	}
+	while (p < q) {
+		const uchar *d = memchr(p, c->delim, (size_t)(q - p));
+		if ((size_t)(d - p) > c->max_key) {
+			return LOAD_LONG;
+		}
+		(*n)++;
+		p = d + 1;
+	}
+	return LOAD_OK;
+}
+
+static void *loader_main(void *arg) {
+	arena *a = arg;
+	loadq *q = a->lq;
+	pthread_mutex_lock(&q->mu);
+	for (;;) {
+		while (q->head == NULL && !q->closing) {
+			pthread_cond_wait(&q->cv, &q->mu);
+		}
+		chunk *ck = q->head;
+		if (ck == NULL) {
+			break;
+		}
+		q->head = ck->next;
+		if (q->head == NULL) {
+			q->tail = NULL;
+		}
+		int failed = atomic_load(&q->failed);
+		int skip = failed && ck->seq > q->err_seq;
+		pthread_mutex_unlock(&q->mu);
+
+		uint64_t n = 0;
+		int kind = LOAD_OK;
+		if (!skip) {
+			const uchar *p = ck->buf + ck->start, *e = ck->buf + ck->end;
+			phase(a, PH_READ);
+			kind = check_chunk(&a->cfg, p, e, &n);
+			if (kind == LOAD_OK && ck->long_tail) {
+				kind = LOAD_LONG;
+			}
+			/* After an error, chunks before it are only counted. */
+			if (kind == LOAD_OK && !failed) {
+				phase(a, PH_INSERT);
+				if (insert_keys(a, a->root, p, e, a->cfg.delim, 1) < 0) {
+					kind = LOAD_OTHER;
+				}
+			}
+			phase(a, PH_NONE);
+			a->st.keys += n;
+		}
+
+		pthread_mutex_lock(&q->mu);
+		q->counts[ck->seq] = n;
+		if (kind != LOAD_OK && (!atomic_load(&q->failed) || ck->seq < q->err_seq)) {
+			q->err_seq = ck->seq;
+			q->err_kind = kind;
+			q->err_line = n + 1;
+			snprintf(q->err, sizeof q->err, "%s", a->err);
+			atomic_store(&q->failed, 1);
+		}
+		ck->next = q->spare;
+		q->spare = ck;
+		q->outstanding--;
+		pthread_cond_broadcast(&q->cv);
+	}
+	pthread_mutex_unlock(&q->mu);
+	return NULL;
+}
+
+/* A free chunk, waiting for one if all are in use; NULL if out of memory. */
+static chunk *chunk_get(loadq *q) {
+	pthread_mutex_lock(&q->mu);
+	while (q->spare == NULL && q->nchunks >= q->max_chunks) {
+		pthread_cond_wait(&q->cv, &q->mu);
+	}
+	chunk *ck = q->spare;
+	if (ck != NULL) {
+		q->spare = ck->next;
+	} else {
+		q->nchunks++;
+	}
+	pthread_mutex_unlock(&q->mu);
+	if (ck == NULL) {
+		if ((ck = malloc(q->chunk_bytes)) == NULL) {
+			pthread_mutex_lock(&q->mu);
+			q->nchunks--;
+			pthread_mutex_unlock(&q->mu);
+			return NULL;
+		}
+		sh_add(q->sh, q->chunk_bytes);
+	}
+	return ck;
+}
+
+static void chunk_unget(loadq *q, chunk *ck) {
+	pthread_mutex_lock(&q->mu);
+	ck->next = q->spare;
+	q->spare = ck;
+	pthread_cond_broadcast(&q->cv);
+	pthread_mutex_unlock(&q->mu);
+}
+
+/* Queue a chunk for the loaders. */
+static int chunk_put(loadq *q, chunk *ck) {
+	pthread_mutex_lock(&q->mu);
+	if (q->next_seq == q->counts_cap) {
+		size_t cap = q->counts_cap ? 2 * q->counts_cap : 1024;
+		uint64_t *counts = realloc(q->counts, cap * sizeof *counts);
+		if (counts == NULL) {
+			ck->next = q->spare;
+			q->spare = ck;
+			pthread_mutex_unlock(&q->mu);
+			return -1;
+		}
+		q->counts = counts;
+		q->counts_cap = cap;
+	}
+	ck->seq = q->next_seq++;
+	ck->next = NULL;
+	if (q->tail != NULL) {
+		q->tail->next = ck;
+	} else {
+		q->head = ck;
+	}
+	q->tail = ck;
+	q->outstanding++;
+	pthread_cond_broadcast(&q->cv);
+	pthread_mutex_unlock(&q->mu);
+	return 0;
+}
+
+/* Let the loader threads finish and exit; their tries stay. */
+static void load_stop(loadq *q) {
+	if (q->stopped) {
+		return;
+	}
+	pthread_mutex_lock(&q->mu);
+	q->closing = 1;
+	pthread_cond_broadcast(&q->cv);
+	pthread_mutex_unlock(&q->mu);
+	for (size_t i = 0; i < q->nloaders; i++) {
+		pthread_join(q->threads[i], NULL);
+	}
+	q->stopped = 1;
+	for (chunk *ck = q->spare, *next; ck != NULL; ck = next) {
+		next = ck->next;
+		free(ck);
+		sh_sub(q->sh, q->chunk_bytes);
+	}
+	q->spare = NULL;
+	q->nchunks = 0;
+}
+
+static void load_free(loadq *q) {
+	if (q == NULL) {
+		return;
+	}
+	load_stop(q);
+	for (size_t i = 0; i < q->nloaders; i++) {
+		arena_free(q->loaders[i]);
+	}
+	pthread_cond_destroy(&q->cv);
+	pthread_mutex_destroy(&q->mu);
+	free(q->counts);
+	free(q->carry);
+	free(q);
+}
+
+/* Start the loader threads. */
+static loadq *load_start(const config *cfg, shared *sh) {
+	loadq *q = calloc(1, sizeof *q);
+	if (q == NULL) {
+		return NULL;
+	}
+	pthread_mutex_init(&q->mu, NULL);
+	pthread_cond_init(&q->cv, NULL);
+	atomic_init(&q->failed, 0);
+	q->sh = sh;
+	q->chunk_bytes = sizeof(chunk) + cfg->pad + cfg->block + 1;
+	q->max_chunks = 2 * (size_t)cfg->threads + 2;
+	q->carry = malloc(cfg->pad);
+	if (q->carry == NULL) {
+		q->stopped = 1;
+		load_free(q);
+		return NULL;
+	}
+	for (int i = 0; i < cfg->threads; i++) {
+		arena *a = arena_new(cfg, sh, 0);
+		if (a == NULL) {
+			break;
+		}
+		a->lq = q;
+		if (pthread_create(&q->threads[q->nloaders], NULL, loader_main, a) != 0) {
+			arena_free(a);
+			break;
+		}
+		q->loaders[q->nloaders++] = a;
+	}
+	if (q->nloaders == 0) {
+		q->stopped = 1;
+		load_free(q);
+		return NULL;
+	}
+	return q;
+}
+
+/* The message for the error the loaders found first. */
+static void load_error(const loadq *q, size_t max_key, char *buf, size_t n) {
+	if (q->err_kind == LOAD_NUL) {
+		snprintf(buf, n, "input contains a NUL byte, which is not supported");
+	} else if (q->err_kind == LOAD_LONG) {
+		uint64_t line = q->err_line;
+		for (size_t i = 0; i < q->err_seq; i++) {
+			line += q->counts[i];
+		}
+		snprintf(buf, n, "line %llu is longer than the maximum key length (%zu bytes)",
+		         (unsigned long long)line, max_key);
+	} else {
+		snprintf(buf, n, "%s", q->err);
+	}
+}
+
+/*
+ * Read one input (from `in`, or else from data[0..len)) and have the loaders
+ * insert it.  Returns when all of it is in the tries, 0 or -1 (with the
+ * error in s->err).
+ */
+static int par_add(bds_sorter *s, FILE *in, const uchar *data, size_t len) {
+	if (s->lq == NULL && (s->lq = load_start(&s->cfg, s->sh)) == NULL) {
+		snprintf(s->err, sizeof s->err, "cannot start a thread");
+		return -1;
+	}
+	loadq *q = s->lq;
+	arena *m = s->main;
+	const config *c = &s->cfg;
+	struct timespec t0, t1, t2;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	char problem[256] = "";
+	int stop = 0;
+	while (!stop && !atomic_load(&q->failed)) {
+		chunk *ck = chunk_get(q);
+		if (ck == NULL) {
+			snprintf(problem, sizeof problem, "out of memory");
+			break;
+		}
+		uchar *base = ck->buf + c->pad;
+		memcpy(base - q->carry_len, q->carry, q->carry_len);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		size_t n;
+		if (in != NULL) {
+			n = fread(base, 1, c->block, in);
+		} else {
+			n = len < c->block ? len : c->block;
+			if (n > 0) {
+				memcpy(base, data, n);
+				data += n;
+				len -= n;
+			}
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t2);
+		m->st.read_time += elapsed(&t1, &t2);
+		if (n == 0) {
+			chunk_unget(q, ck);
+			break;
+		}
+		m->st.bytes_in += n;
+		uchar *start = base - q->carry_len, *end = base + n, *last = end;
+		while (last > start && last[-1] != c->delim) {
+			last--;
+		}
+		size_t tail = (size_t)(end - last);
+		ck->start = (size_t)(start - ck->buf);
+		ck->end = (size_t)(last - ck->buf);
+		ck->long_tail = tail > c->max_key;
+		if (ck->long_tail) {
+			stop = 1; /* the loader reports it, with its line number */
+		} else {
+			memcpy(q->carry, last, tail);
+			q->carry_len = tail;
+		}
+		if (last == start && !ck->long_tail) {
+			chunk_unget(q, ck);
+		} else if (chunk_put(q, ck) < 0) {
+			snprintf(problem, sizeof problem, "out of memory");
+			break;
+		}
+	}
+	if (problem[0] == '\0' && in != NULL && ferror(in)) {
+		char eb[128];
+		snprintf(problem, sizeof problem, "reading input: %s", errmsg(errno, eb, sizeof eb));
+	}
+	/* End of the input: supply a missing final delimiter. */
+	if (problem[0] == '\0' && !stop && q->carry_len > 0 && !atomic_load(&q->failed)) {
+		chunk *ck = chunk_get(q);
+		if (ck == NULL) {
+			snprintf(problem, sizeof problem, "out of memory");
+		} else {
+			memcpy(ck->buf + c->pad, q->carry, q->carry_len);
+			ck->buf[c->pad + q->carry_len] = (uchar)c->delim;
+			ck->start = c->pad;
+			ck->end = c->pad + q->carry_len + 1;
+			ck->long_tail = 0;
+			q->carry_len = 0;
+			if (chunk_put(q, ck) < 0) {
+				snprintf(problem, sizeof problem, "out of memory");
+			}
+		}
+	}
+
+	/* Wait until every chunk is loaded. */
+	pthread_mutex_lock(&q->mu);
+	while (q->outstanding > 0) {
+		pthread_cond_wait(&q->cv, &q->mu);
+	}
+	pthread_mutex_unlock(&q->mu);
+	clock_gettime(CLOCK_MONOTONIC, &t2);
+	m->st.total_time += elapsed(&t0, &t2);
+
+	if (atomic_load(&q->failed)) {
+		load_error(q, c->max_key, s->err, sizeof s->err);
+		return -1;
+	}
+	if (problem[0] != '\0') {
+		snprintf(s->err, sizeof s->err, "%s", problem);
+		return -1;
+	}
+	return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Parallel output                                                        */
 /* ---------------------------------------------------------------------- */
 
 /*
- * With several threads, bds_write splits the loaded trie into a sequence of
- * "items" in output order: the keys that end at a node, and the leaves (vbins
- * and bins) hanging from its slots.  Runs of consecutive items form "tasks"
- * of at least a block of keys each.  Worker threads take tasks in order, each
- * with its own arena: a worker adopts an item's leaf (moving it to its own
- * memory account and bin pool), then sorts and formats it exactly as emit
- * does in the single-threaded case.
+ * With several threads, bds_write walks the loaded tries (one per input
+ * loader, see "Parallel input") in lockstep and turns them into a sequence
+ * of "items" in output order: the keys that end at a node, and what hangs
+ * from each slot.  Where only one trie has something in a slot and it is a
+ * leaf (vbin or bin), that leaf is the item.  Where several do, and they
+ * are all nodes, the walk goes down into them.  Otherwise the item is a
+ * "multi" item: a list of "sources", the leaves found there and every leaf
+ * and key count below the nodes found there, each with its path relative to
+ * the slot.  Leaves are detached from their arenas' accounts when they are
+ * listed, and nodes are released, so workers never look at another arena's
+ * nodes.
+ *
+ * Runs of consecutive items form "tasks" of at least a block of keys each.
+ * Worker threads take tasks in order, each with its own arena.  For a
+ * plain item, a worker adopts the leaf (moving it to its own memory account
+ * and bin pool) and writes it exactly as emit does in the single-threaded
+ * case.  For a multi item, it takes the sources one by one and inserts their
+ * keys into one new sub-trie, which it then writes; a few small vbins are
+ * simply sorted together.
  *
  * Formatted output goes into blocks queued on the task; the calling thread
  * writes the queues task by task, the "head" task first, and frees the
@@ -1401,18 +1987,31 @@ static arena *arena_new(const config *cfg, shared *sh, int input) {
  * thread.
  */
 
-enum { ITEM_NULLS, ITEM_VBIN, ITEM_BIN };
+enum { ITEM_NULLS, ITEM_VBIN, ITEM_BIN, ITEM_MULTI };
 
-typedef struct item {
-	void *leaf;          /* vbin tail, or bin in the main arena's pool */
-	uint64_t nulls;      /* ITEM_NULLS: keys equal to the prefix */
+/* A leaf, or a count of keys, from one arena. */
+typedef struct source {
+	void *leaf;          /* vbin tail, or bin in its arena's pool */
+	arena *from;
+	uint64_t nulls;      /* ITEM_NULLS: keys equal to the path */
 	uint64_t cost;       /* bytes of keys, roughly */
 	size_t mem;          /* memory the leaf holds */
+	size_t path;         /* offset in par->prefixes of the path from the */
+	size_t path_len;     /*   item's slot to the source's node... */
+	int c;               /*   and the leaf's slot in that node, or -1 */
+	int kind;
+	int taken;           /* by a worker */
+} source;
+
+typedef struct item {
+	source s;            /* the leaf or keys, unless ITEM_MULTI */
 	size_t prefix;       /* offset of the prefix in par->prefixes */
 	size_t depth;        /* prefix length */
-	int c;               /* the leaf's slot */
+	int c;               /* the slot of the leaf or sources */
 	int kind;
-	int adopted;         /* taken over by a worker */
+	size_t first, count; /* ITEM_MULTI: its sources */
+	uint64_t cost;
+	size_t need;         /* memory needed to write it, roughly */
 } item;
 
 struct oblock {
@@ -1446,9 +2045,15 @@ struct par {
 	/* Read-only while the workers run. */
 	item *items;
 	size_t nitems;
+	source *sources;
+	size_t nsources;
 	uchar *prefixes;
 	size_t prefix_len;
 	size_t block_bytes;  /* sizeof(oblock) + block + pad */
+	/* Used while collecting: the nodes being walked in lockstep. */
+	arena **ga;
+	node **gn;
+	size_t gtop;
 };
 
 static void par_fail(par *p, const char *msg) {
@@ -1529,10 +2134,13 @@ static int await_memory(arena *a, size_t need) {
 	return atomic_load(&p->failed) ? -1 : 0;
 }
 
-/* Count the items and prefix bytes of the trie below nd. */
-static void measure(const arena *a, const node *nd, size_t depth, size_t *items,
-                    size_t *bytes) {
-	*items += 1;
+/* Count the nodes, leaves, prefix bytes, and depth of the trie below nd. */
+static void measure(const arena *a, const node *nd, size_t depth, size_t *entries,
+                    size_t *bytes, size_t *max_depth) {
+	*entries += 1;
+	if (depth > *max_depth) {
+		*max_depth = depth;
+	}
 	for (int c = 1; c < NSLOTS; c++) {
 		const void *v = nd->slot[c];
 		if (v == NULL) {
@@ -1540,28 +2148,81 @@ static void measure(const arena *a, const node *nd, size_t depth, size_t *items,
 		}
 		if (is_node(a, v)) {
 			*bytes += depth + 1;
-			measure(a, v, depth + 1, items, bytes);
+			measure(a, v, depth + 1, entries, bytes, max_depth);
 		} else {
-			*items += 1;
+			*entries += 1;
 		}
 	}
 }
 
-/*
- * Turn the trie below nd, whose prefix is at par->prefixes + poff, into
- * items in output order.  Leaves are detached from the main arena's
- * accounts, to be adopted by workers; nodes are released.
- */
-static void collect(arena *a, par *p, node *nd, size_t depth, size_t poff) {
+/* Memory needed to write a source beyond what it holds, roughly: a sub-trie
+ * takes about 1.1 times the size of its keys, and one rebuilt from memory
+ * frees the old blocks as it goes. */
+static size_t source_need(const source *s) {
+	if (s->kind == ITEM_BIN && ((const bin *)s->leaf)->fd >= 0) {
+		return (size_t)(s->cost + s->cost / 8);
+	}
+	return (size_t)(s->cost / 4);
+}
+
+/* Describe the leaf v of arena a in s, detaching it from a's accounts. */
+static void detach_leaf(arena *a, void *v, source *s) {
+	memset(s, 0, sizeof *s);
+	s->leaf = v;
+	s->from = a;
+	if (is_bin(a, v)) {
+		bin *b = v;
+		s->kind = ITEM_BIN;
+		s->cost = (uint64_t)(b->ap - b->buf) +
+		          (b->fd >= 0 ? b->file_bytes : (uint64_t)b->nblocks * a->cfg.block);
+		s->mem = bin_buf_size(a, b);
+		if (b->fd < 0) {
+			s->mem += b->nblocks * (a->cfg.sink_size + sizeof(sink));
+			heap_remove(a, b);
+			a->sbins--;
+			a->sinks -= b->nblocks;
+		} else {
+			a->fbins--;
+		}
+	} else {
+		vbin_hdr h;
+		memcpy(&h, v, sizeof h);
+		s->kind = ITEM_VBIN;
+		s->cost = (uint64_t)((uchar *)v - h.base);
+		s->mem = a->cfg.level_size[h.level] + a->cfg.pad;
+		a->vbins--;
+	}
+	a->mem -= s->mem;
+}
+
+static item *new_item(par *p, int kind, size_t depth, size_t poff, int c) {
+	item *it = &p->items[p->nitems++];
+	memset(it, 0, sizeof *it);
+	it->kind = kind;
+	it->depth = depth;
+	it->prefix = poff;
+	it->c = c;
+	return it;
+}
+
+static source *add_source(par *p, item *it) {
+	it->count++;
+	return &p->sources[p->nsources++];
+}
+
+/* List as sources of `it` everything below nd (of arena a), whose path from
+ * the item's slot is at par->prefixes + poff; release the nodes. */
+static void flatten(par *p, item *it, arena *a, node *nd, size_t poff, size_t len) {
 	if (nd->nulls > 0) {
-		item *it = &p->items[p->nitems++];
-		memset(it, 0, sizeof *it);
-		it->kind = ITEM_NULLS;
-		it->nulls = nd->nulls;
-		it->cost = nd->nulls * (depth + 1);
-		it->prefix = poff;
-		it->depth = depth;
-		it->c = -1;
+		source *s = add_source(p, it);
+		memset(s, 0, sizeof *s);
+		s->kind = ITEM_NULLS;
+		s->from = a;
+		s->nulls = nd->nulls;
+		s->cost = nd->nulls * (it->depth + 2 + len);
+		s->path = poff;
+		s->path_len = len;
+		s->c = -1;
 	}
 	for (int c = 1; c < NSLOTS; c++) {
 		void *v = nd->slot[c];
@@ -1570,71 +2231,118 @@ static void collect(arena *a, par *p, node *nd, size_t depth, size_t poff) {
 		}
 		if (is_node(a, v)) {
 			size_t off = p->prefix_len;
-			memcpy(p->prefixes + off, p->prefixes + poff, depth);
-			p->prefixes[off + depth] = (uchar)c;
-			p->prefix_len += depth + 1;
-			collect(a, p, v, depth + 1, off);
+			memcpy(p->prefixes + off, p->prefixes + poff, len);
+			p->prefixes[off + len] = (uchar)c;
+			p->prefix_len += len + 1;
+			flatten(p, it, a, v, off, len + 1);
 			continue;
 		}
-		item *it = &p->items[p->nitems++];
-		memset(it, 0, sizeof *it);
-		it->leaf = v;
-		it->prefix = poff;
-		it->depth = depth;
-		it->c = c;
-		if (is_bin(a, v)) {
-			bin *b = v;
-			it->kind = ITEM_BIN;
-			it->cost = (uint64_t)b->nblocks * a->cfg.block + (uint64_t)(b->ap - b->buf);
-			it->mem = a->cfg.sink_size;
-			if (b->fd < 0) {
-				it->mem += b->nblocks * (a->cfg.sink_size + sizeof(sink));
-				heap_remove(a, b);
-				a->sbins--;
-				a->sinks -= b->nblocks;
-			} else {
-				a->fbins--;
-			}
-		} else {
-			vbin_hdr h;
-			memcpy(&h, v, sizeof h);
-			it->kind = ITEM_VBIN;
-			it->cost = (uint64_t)((uchar *)v - h.base);
-			it->mem = a->cfg.level_size[h.level] + a->cfg.pad;
-			a->vbins--;
-		}
-		a->mem -= it->mem;
+		source *s = add_source(p, it);
+		detach_leaf(a, v, s);
+		s->path = poff;
+		s->path_len = len;
+		s->c = c;
 	}
 	node_free(a, nd);
 }
 
-/* Memory needed to write an item beyond what it holds, roughly: a sub-trie
- * takes about 1.1 times the size of its keys, and one rebuilt from memory
- * frees the old blocks as it goes. */
-static size_t item_need(const item *it) {
-	if (it->kind == ITEM_BIN && ((const bin *)it->leaf)->fd >= 0) {
-		return (size_t)(it->cost + it->cost / 8);
+/*
+ * Turn the tries below nodes gn[0..k) (of arenas ga[0..k)), all at the
+ * prefix at par->prefixes + poff, into items in output order.  Leaves are
+ * detached from their arenas' accounts, to be adopted by workers; nodes are
+ * released.
+ */
+static void collect(par *p, arena **ga, node **gn, size_t k, size_t depth,
+                    size_t poff) {
+	uint64_t nulls = 0;
+	for (size_t j = 0; j < k; j++) {
+		nulls += gn[j]->nulls;
 	}
-	return (size_t)(it->cost / 4);
+	if (nulls > 0) {
+		item *it = new_item(p, ITEM_NULLS, depth, poff, -1);
+		it->s.kind = ITEM_NULLS;
+		it->s.nulls = nulls;
+		it->cost = nulls * (depth + 1);
+	}
+	/* Room for the children of this level. */
+	arena **ca = p->ga + p->gtop;
+	node **cn = p->gn + p->gtop;
+	p->gtop += k;
+	for (int c = 1; c < NSLOTS; c++) {
+		size_t kn = 0, kl = 0, leaf = 0;
+		for (size_t j = 0; j < k; j++) {
+			void *v = gn[j]->slot[c];
+			if (v == NULL) {
+				continue;
+			}
+			if (is_node(ga[j], v)) {
+				ca[kn] = ga[j];
+				cn[kn++] = v;
+			} else {
+				kl++;
+				leaf = j;
+			}
+		}
+		if (kn == 0 && kl == 0) {
+			continue;
+		}
+		if (kl == 0) {
+			size_t off = p->prefix_len;
+			memcpy(p->prefixes + off, p->prefixes + poff, depth);
+			p->prefixes[off + depth] = (uchar)c;
+			p->prefix_len += depth + 1;
+			collect(p, ca, cn, kn, depth + 1, off);
+			continue;
+		}
+		if (kn == 0 && kl == 1) {
+			item *it = new_item(p, ITEM_VBIN, depth, poff, c);
+			detach_leaf(ga[leaf], gn[leaf]->slot[c], &it->s);
+			it->kind = it->s.kind;
+			it->cost = it->s.cost;
+			it->need = source_need(&it->s);
+			continue;
+		}
+		item *it = new_item(p, ITEM_MULTI, depth, poff, c);
+		it->first = p->nsources;
+		for (size_t j = 0; j < k; j++) {
+			void *v = gn[j]->slot[c];
+			if (v == NULL) {
+				continue;
+			}
+			if (is_node(ga[j], v)) {
+				flatten(p, it, ga[j], v, 0, 0);
+			} else {
+				source *s = add_source(p, it);
+				detach_leaf(ga[j], v, s);
+				s->c = -1;
+			}
+		}
+		for (size_t i = it->first; i < it->first + it->count; i++) {
+			it->cost += p->sources[i].cost;
+			it->need += source_need(&p->sources[i]);
+		}
+	}
+	p->gtop -= k;
+	for (size_t j = 0; j < k; j++) {
+		node_free(ga[j], gn[j]);
+	}
 }
 
-/* Take over an item: put its leaf (or keys) under the holding node. */
-static int adopt(arena *a, item *it, node *hold) {
-	if (it->kind == ITEM_NULLS) {
-		hold->nulls = it->nulls;
-		return 0;
-	}
-	if (it->kind == ITEM_VBIN) {
+/* Take over a leaf: account for it, and hang it from slot c of nd. */
+static int adopt(arena *a, source *s, node *nd, int c) {
+	if (s->kind == ITEM_VBIN) {
 		a->vbins++;
-		hold->slot[it->c] = it->leaf;
+		nd->slot[c] = s->leaf;
 	} else {
-		const bin *src = it->leaf;
+		const bin *src = s->leaf;
 		bin *b = bin_new(a);
 		if (b == NULL) {
 			return -1;
 		}
 		b->buf = src->buf;
 		b->ap = src->ap;
+		b->lim = src->lim;
+		b->file_bytes = src->file_bytes;
 		b->count = src->count;
 		b->nblocks = src->nblocks;
 		b->head = src->head;
@@ -1647,11 +2355,153 @@ static int adopt(arena *a, item *it, node *hold) {
 		} else {
 			a->fbins++;
 		}
-		hold->slot[it->c] = b;
+		nd->slot[c] = b;
 	}
-	a->mem += it->mem;
-	it->adopted = 1;
+	a->mem += s->mem;
+	s->taken = 1;
 	note_counts(a);
+	return 0;
+}
+
+/* Write a plain item: put it under a holding node and walk that. */
+static int write_item(arena *a, par *p, item *it) {
+	node *hold = node_new(a);
+	if (hold == NULL) {
+		return -1;
+	}
+	a->walk_root = hold;
+	if (it->kind == ITEM_NULLS) {
+		hold->nulls = it->s.nulls;
+	} else if (adopt(a, &it->s, hold, it->c) < 0) {
+		return -1;
+	}
+	memcpy(a->prefix, p->prefixes + it->prefix, it->depth);
+	if (emit(a, hold, it->depth) < 0) {
+		return -1;
+	}
+	a->walk_root = NULL;
+	return 0;
+}
+
+/* Sort the strings of a few vbins hanging from stg->slot[1..n] together,
+ * write them, and free the vbins. */
+static int write_vbins(arena *a, node *stg, size_t n, size_t depth, int c) {
+	phase(a, PH_SORT);
+	size_t count = 0;
+	for (size_t j = 1; j <= n; j++) {
+		vbin_hdr h;
+		memcpy(&h, stg->slot[j], sizeof h);
+		uchar *q = h.base;
+		for (uint32_t i = 0; i < h.count; i++) {
+			a->ptrs[count++] = q;
+			q += strlen((char *)q) + 1;
+		}
+	}
+	if (mkqsort(a->ptrs, count, 0) < 0) {
+		return fail(a, "out of memory");
+	}
+	phase(a, PH_WRITE);
+	for (size_t i = 0; i < count; i++) {
+		if (put_key(a, depth, c, a->ptrs[i]) < 0) {
+			return -1;
+		}
+	}
+	for (size_t j = 1; j <= n; j++) {
+		vbin_hdr h;
+		memcpy(&h, stg->slot[j], sizeof h);
+		vbin_free(a, h.base, h.level);
+		stg->slot[j] = NULL;
+	}
+	return 0;
+}
+
+/* Write a multi item: insert its sources' keys into one sub-trie (or sort a
+ * few small vbins together), then walk it. */
+static int write_multi(arena *a, par *p, item *it) {
+	source *ss = &p->sources[it->first];
+	node *stg = node_new(a);
+	if (stg == NULL) {
+		return -1;
+	}
+	a->staging = stg;
+	memcpy(a->prefix, p->prefixes + it->prefix, it->depth);
+
+	int direct = it->count < NSLOTS;
+	uint64_t strings = 0;
+	for (size_t j = 0; j < it->count && direct; j++) {
+		if (ss[j].kind != ITEM_VBIN || ss[j].path_len != 0 || ss[j].c >= 0) {
+			direct = 0;
+		} else {
+			vbin_hdr h;
+			memcpy(&h, ss[j].leaf, sizeof h);
+			strings += h.count;
+		}
+	}
+	if (direct && strings <= a->cfg.max_count) {
+		for (size_t j = 0; j < it->count; j++) {
+			if (adopt(a, &ss[j], stg, (int)j + 1) < 0) {
+				return -1;
+			}
+		}
+		if (write_vbins(a, stg, it->count, it->depth, it->c) < 0) {
+			return -1;
+		}
+		node_free(a, stg);
+		a->staging = NULL;
+		return 0;
+	}
+
+	node *rt = node_new(a);
+	if (rt == NULL) {
+		return -1;
+	}
+	a->pending = rt;
+	a->trie_bytes = 0;
+	phase(a, PH_INSERT);
+	uchar path[4096 + 1];
+	for (size_t j = 0; j < it->count; j++) {
+		source *s = &ss[j];
+		size_t len = s->path_len;
+		memcpy(path, p->prefixes + s->path, len);
+		if (s->c >= 0) {
+			path[len++] = (uchar)s->c;
+		}
+		if (s->kind == ITEM_NULLS) {
+			if (insert_repeated(a, rt, path, len, s->nulls) < 0) {
+				return -1;
+			}
+			continue;
+		}
+		if (adopt(a, s, stg, 1) < 0) {
+			return -1;
+		}
+		if (s->kind == ITEM_VBIN) {
+			uchar *tail = stg->slot[1];
+			vbin_hdr h;
+			memcpy(&h, tail, sizeof h);
+			if (insert_prefixed(a, rt, path, len, h.base, tail) < 0) {
+				return -1;
+			}
+			vbin_free(a, h.base, h.level);
+		} else if (load_bin(a, rt, stg->slot[1], path, len) < 0) {
+			return -1;
+		}
+		stg->slot[1] = NULL;
+	}
+	node_free(a, stg);
+	a->staging = NULL;
+
+	node *hold = node_new(a);
+	if (hold == NULL) {
+		return -1;
+	}
+	hold->slot[it->c] = rt;
+	a->pending = NULL;
+	a->walk_root = hold;
+	if (emit(a, hold, it->depth) < 0) {
+		return -1;
+	}
+	a->walk_root = NULL;
 	return 0;
 }
 
@@ -1665,19 +2515,9 @@ static int run_task(arena *a, task *t) {
 			return -1;
 		}
 		item *it = &p->items[i];
-		node *hold = node_new(a);
-		if (hold == NULL) {
+		if ((it->kind == ITEM_MULTI ? write_multi(a, p, it) : write_item(a, p, it)) < 0) {
 			return -1;
 		}
-		a->walk_root = hold;
-		if (adopt(a, it, hold) < 0) {
-			return -1;
-		}
-		memcpy(a->prefix, p->prefixes + it->prefix, it->depth);
-		if (emit(a, hold, it->depth) < 0) {
-			return -1;
-		}
-		a->walk_root = NULL;
 	}
 	if (queue_output(a, 0) < 0) {
 		return -1;
@@ -1770,14 +2610,16 @@ static void write_tasks(arena *a, par *p, FILE *out) {
 	}
 }
 
-/* Release a leaf no worker adopted (after an error). */
-static void release_item(arena *a, item *it) {
-	if (it->kind == ITEM_VBIN) {
+/* Release a leaf no worker took (after an error), and return a bin's
+ * record to its arena. */
+static void release_source(shared *sh, source *s) {
+	if (!s->taken && s->kind == ITEM_VBIN) {
 		vbin_hdr h;
-		memcpy(&h, it->leaf, sizeof h);
+		memcpy(&h, s->leaf, sizeof h);
 		free(h.base);
-	} else if (it->kind == ITEM_BIN) {
-		bin *b = it->leaf;
+		sh_sub(sh, s->mem);
+	} else if (!s->taken && s->kind == ITEM_BIN) {
+		bin *b = s->leaf;
 		for (sink *k = b->head, *next; k != NULL; k = next) {
 			next = k->next;
 			free(k->buf);
@@ -1787,19 +2629,24 @@ static void release_item(arena *a, item *it) {
 			close(b->fd);
 		}
 		free(b->buf);
+		sh_sub(sh, s->mem);
 	}
-	sh_sub(a->sh, it->mem);
+	if (s->kind == ITEM_BIN) {
+		bin_free(s->from, s->leaf);
+	}
 }
 
-/* Add a worker's counts and times to d.  The workers' "most at once"
- * counts are added up, as they may all peak together. */
+/* Add an arena's counts and times to d.  The "most at once" counts are
+ * added up, as the arenas may all peak together. */
 static void add_stats(bds_stats *d, const bds_stats *w) {
+	d->keys += w->keys;
 	d->temp_bytes += w->temp_bytes;
 	d->max_nodes += w->max_nodes;
 	d->max_vbins += w->max_vbins;
 	d->max_sbins += w->max_sbins;
 	d->max_sinks += w->max_sinks;
 	d->max_fbins += w->max_fbins;
+	d->read_time += w->read_time;
 	d->insert_time += w->insert_time;
 	d->sort_time += w->sort_time;
 	d->write_time += w->write_time;
@@ -1807,20 +2654,41 @@ static void add_stats(bds_stats *d, const bds_stats *w) {
 	d->temp_read_time += w->temp_read_time;
 }
 
-/* Split the main arena's trie into items and tasks.  Returns -1 if out of
- * memory, leaving the trie alone. */
-static int plan_tasks(arena *a, par *p, size_t *max_items, size_t *prefix_bytes) {
-	*max_items = 0;
-	*prefix_bytes = 0;
-	measure(a, a->root, 0, max_items, prefix_bytes);
-	p->items = mem_alloc(a, *max_items * sizeof(item));
-	p->tasks = mem_alloc(a, *max_items * sizeof(task));
-	p->prefixes = mem_alloc(a, *prefix_bytes + 1);
-	if (p->items == NULL || p->tasks == NULL || p->prefixes == NULL) {
+/* Sizes of the arrays plan_tasks allocates. */
+typedef struct plan_sizes {
+	size_t entries, prefix_bytes, levels;
+} plan_sizes;
+
+/* Split the tries of arenas ar[0..n) into items and tasks.  Returns -1 if
+ * out of memory, leaving the tries alone. */
+static int plan_tasks(arena *a, par *p, arena **ar, size_t n, plan_sizes *z) {
+	memset(z, 0, sizeof *z);
+	for (size_t i = 0; i < n; i++) {
+		size_t max_depth = 0;
+		measure(ar[i], ar[i]->root, 0, &z->entries, &z->prefix_bytes, &max_depth);
+		if (max_depth + 2 > z->levels) {
+			z->levels = max_depth + 2;
+		}
+	}
+	/* The roots, then room for the children of each level. */
+	z->levels *= n;
+	p->items = mem_alloc(a, z->entries * sizeof(item));
+	p->sources = mem_alloc(a, z->entries * sizeof(source));
+	p->tasks = mem_alloc(a, z->entries * sizeof(task));
+	p->prefixes = mem_alloc(a, z->prefix_bytes + 1);
+	p->ga = mem_alloc(a, z->levels * sizeof(arena *));
+	p->gn = mem_alloc(a, z->levels * sizeof(node *));
+	if (p->items == NULL || p->sources == NULL || p->tasks == NULL ||
+	    p->prefixes == NULL || p->ga == NULL || p->gn == NULL) {
 		return -1;
 	}
-	collect(a, p, a->root, 0, 0);
-	a->root = NULL;
+	for (size_t i = 0; i < n; i++) {
+		p->ga[i] = ar[i];
+		p->gn[i] = ar[i]->root;
+		ar[i]->root = NULL;
+	}
+	p->gtop = n;
+	collect(p, p->ga, p->gn, n, 0, 0);
 
 	/* Group the items into tasks of at least a block of keys. */
 	uint64_t cost = 0;
@@ -1833,14 +2701,24 @@ static int plan_tasks(arena *a, par *p, size_t *max_items, size_t *prefix_bytes)
 		}
 		task *t = &p->tasks[p->ntasks - 1];
 		t->count++;
-		t->need += item_need(&p->items[i]);
+		t->need += p->items[i].need;
 		cost += p->items[i].cost;
 	}
 	return 0;
 }
 
-/* Write out the main arena's trie using worker threads. */
-static int parallel_write(bds_sorter *s, FILE *out) {
+static void free_plan(arena *a, par *p, const plan_sizes *z) {
+	mem_free(a, p->items, z->entries * sizeof(item));
+	mem_free(a, p->sources, z->entries * sizeof(source));
+	mem_free(a, p->tasks, z->entries * sizeof(task));
+	mem_free(a, p->prefixes, z->prefix_bytes + 1);
+	mem_free(a, p->ga, z->levels * sizeof(arena *));
+	mem_free(a, p->gn, z->levels * sizeof(node *));
+}
+
+/* Write out the tries of arenas ar[0..n) using worker threads.  Bookkeeping
+ * goes in the main arena. */
+static int parallel_write(bds_sorter *s, arena **ar, size_t n, FILE *out) {
 	arena *a = s->main;
 	struct timespec start, end;
 	phase(a, PH_NONE);
@@ -1849,9 +2727,9 @@ static int parallel_write(bds_sorter *s, FILE *out) {
 	par p;
 	memset(&p, 0, sizeof p);
 	p.block_bytes = sizeof(oblock) + a->cfg.block + a->cfg.pad;
-	size_t max_items, prefix_bytes;
+	plan_sizes z;
 	phase(a, PH_SORT);
-	int status = plan_tasks(a, &p, &max_items, &prefix_bytes);
+	int status = plan_tasks(a, &p, ar, n, &z);
 	phase(a, PH_NONE);
 
 	size_t nworkers = status < 0 ? 0 : (size_t)a->cfg.threads;
@@ -1865,7 +2743,7 @@ static int parallel_write(bds_sorter *s, FILE *out) {
 	pthread_mutex_init(&p.mu, NULL);
 	pthread_cond_init(&p.cv, NULL);
 	for (size_t i = 0; i < nworkers; i++) {
-		workers[i] = arena_new(&a->cfg, a->sh, 0);
+		workers[i] = arena_new(&a->cfg, a->sh, ARENA_IBUF);
 		if (workers[i] == NULL) {
 			break;
 		}
@@ -1902,22 +2780,19 @@ static int parallel_write(bds_sorter *s, FILE *out) {
 		oblock_free(a->sh, &p, b);
 	}
 	for (size_t i = 0; i < p.nitems; i++) {
-		item *it = &p.items[i];
-		if (!it->adopted) {
-			release_item(a, it);
-		}
-		if (it->kind == ITEM_BIN) {
-			bin_free(a, it->leaf);
+		if (p.items[i].kind == ITEM_VBIN || p.items[i].kind == ITEM_BIN) {
+			release_source(a->sh, &p.items[i].s);
 		}
 	}
-	mem_free(a, p.items, max_items * sizeof(item));
-	mem_free(a, p.tasks, max_items * sizeof(task));
-	mem_free(a, p.prefixes, prefix_bytes + 1);
+	for (size_t i = 0; i < p.nsources; i++) {
+		release_source(a->sh, &p.sources[i]);
+	}
+	free_plan(a, &p, &z);
 
-	/* The workers' peaks follow the main arena's (loading). */
+	/* The workers' peaks follow the loaders'. */
 	bds_stats ws;
 	memset(&ws, 0, sizeof ws);
-	size_t leaked = a->mem - a->fixed_mem;
+	size_t leaked = 0;
 	for (size_t i = 0; i < nworkers && workers[i] != NULL; i++) {
 		arena *w = workers[i];
 		if (w->cur != NULL) {
@@ -1944,7 +2819,14 @@ static int parallel_write(bds_sorter *s, FILE *out) {
 	st->threads = (int)started;
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	st->total_time += elapsed(&start, &end);
-	st->leaked_memory = leaked;
+	if (status == 0) {
+		for (size_t i = 0; i < n; i++) {
+			if (ar[i] != a) {
+				leaked += ar[i]->mem - ar[i]->fixed_mem;
+			}
+		}
+		st->leaked_memory = leaked + (a->mem - a->fixed_mem);
+	}
 
 	if (status < 0) {
 		return -1;
@@ -1970,7 +2852,7 @@ bds_sorter *bds_new(const bds_options *opt, char *err, size_t errlen) {
 		} else {
 			atomic_init(&s->sh->mem, 0);
 			atomic_init(&s->sh->peak, 0);
-			if ((s->main = arena_new(&s->cfg, s->sh, 1)) == NULL) {
+			if ((s->main = arena_new(&s->cfg, s->sh, ARENA_IBUF | ARENA_OBUF)) == NULL) {
 				problem = "out of memory";
 			}
 		}
@@ -1989,6 +2871,7 @@ void bds_free(bds_sorter *s) {
 	if (s == NULL) {
 		return;
 	}
+	load_free(s->lq);
 	arena_free(s->main);
 	free(s->sh);
 	free(s->cfg.temp_dir);
@@ -2001,6 +2884,25 @@ const char *bds_error(const bds_sorter *s) {
 
 void bds_get_stats(const bds_sorter *s, bds_stats *stats) {
 	*stats = s->main->st;
+	if (s->lq != NULL) {
+		/* The loaders' counts and times (their arenas are not shared, but
+		 * they are only read once the loaders are idle). */
+		bds_stats ls;
+		memset(&ls, 0, sizeof ls);
+		for (size_t i = 0; i < s->lq->nloaders; i++) {
+			add_stats(&ls, &s->lq->loaders[i]->st);
+		}
+		stats->keys += ls.keys;
+		stats->temp_bytes += ls.temp_bytes;
+		stats->read_time += ls.read_time;
+		stats->insert_time += ls.insert_time;
+		stats->temp_write_time += ls.temp_write_time;
+		stats->max_nodes = MAX(stats->max_nodes, ls.max_nodes);
+		stats->max_vbins = MAX(stats->max_vbins, ls.max_vbins);
+		stats->max_sbins = MAX(stats->max_sbins, ls.max_sbins);
+		stats->max_sinks = MAX(stats->max_sinks, ls.max_sinks);
+		stats->max_fbins = MAX(stats->max_fbins, ls.max_fbins);
+	}
 	stats->peak_memory = atomic_load(&s->sh->peak);
 }
 
@@ -2020,12 +2922,18 @@ int bds_add(bds_sorter *s, FILE *in) {
 	if (check_usable(s) < 0) {
 		return -1;
 	}
+	if (s->cfg.threads > 1) {
+		return par_add(s, in, NULL, 0);
+	}
 	return arena_add(s->main, in);
 }
 
 int bds_add_buffer(bds_sorter *s, const void *data, size_t len) {
 	if (check_usable(s) < 0) {
 		return -1;
+	}
+	if (s->cfg.threads > 1) {
+		return par_add(s, NULL, data, len);
 	}
 	return arena_add_buffer(s->main, data, len);
 }
@@ -2036,7 +2944,11 @@ int bds_write(bds_sorter *s, FILE *out) {
 	}
 	s->written = 1;
 	if (s->cfg.threads > 1) {
-		return parallel_write(s, out);
+		if (s->lq == NULL) {
+			return parallel_write(s, &s->main, 1, out); /* no input */
+		}
+		load_stop(s->lq);
+		return parallel_write(s, s->lq->loaders, s->lq->nloaders, out);
 	}
 	return arena_write(s->main, out);
 }
