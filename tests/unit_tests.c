@@ -859,6 +859,30 @@ TEST(write_error) {
 	free(b.data);
 }
 
+TEST(temp_file_error) {
+	/* Temporary files cannot be created, so spilling fails part way through
+	 * inserting a key: the error is reported, and freeing the sorter must
+	 * still find a valid trie. */
+	buffer b = gen_random(3, 100000, 'a', 'z', 0, 30, '\n');
+	for (int threads = 1; threads <= 4; threads += 3) {
+		bds_options opt;
+		small_options(&opt);
+		opt.threads = threads;
+		opt.temp_dir = "/nonexistent-bdsort-test-dir";
+		bds_sorter *s = bds_new(&opt, NULL, 0);
+		CHECK(s != NULL);
+		if (bds_add_buffer(s, b.data, b.len) == 0) {
+			FILE *out = tmpfile();
+			CHECK(out != NULL);
+			CHECK(bds_write(s, out) < 0);
+			fclose(out);
+		}
+		CHECK(strstr(bds_error(s), "creating temporary file") != NULL);
+		bds_free(s);
+	}
+	free(b.data);
+}
+
 /* Random options and data; each run is reproducible from its seed. */
 TEST(randomized) {
 	for (uint64_t seed = 1; seed <= 60; seed++) {
@@ -936,6 +960,7 @@ int main(int argc, char *argv[]) {
 	RUN(threads);
 	RUN(threads_input_errors);
 	RUN(write_error);
+	RUN(temp_file_error);
 	RUN(randomized);
 	return TEST_SUMMARY();
 }

@@ -515,6 +515,11 @@ static bin *make_sink_bin(arena *a, uchar *base, uchar *limit, uchar *end,
 	sink *k = mem_alloc(a, sizeof *k);
 	uchar *buf = mem_alloc(a, a->cfg.sink_size);
 	if (b == NULL || k == NULL || buf == NULL) {
+		mem_free(a, buf, a->cfg.sink_size);
+		mem_free(a, k, sizeof *k);
+		if (b != NULL) {
+			bin_free(a, b);
+		}
 		return NULL;
 	}
 	k->buf = base;
@@ -712,6 +717,21 @@ static int burst(arena *a, node *parent, int ch, uchar *base, uchar *end,
 }
 
 /*
+ * Adding a key to the vbin at nd->slot[ch] failed after the key overwrote
+ * the header at the vbin's old tail.  Store the header after the key
+ * instead, in the slack every bin buffer has, so that the slot is valid for
+ * cleanup again; unless burst has already replaced the slot.  Returns -1.
+ */
+static int vbin_add_failed(node *nd, int ch, const void *old_tail, const vbin_hdr *h,
+                           uchar *end) {
+	if (nd->slot[ch] == old_tail) {
+		memcpy(end, h, sizeof *h);
+		nd->slot[ch] = end;
+	}
+	return -1;
+}
+
+/*
  * Insert the keys in [b, end) into the trie below root.  Each key ends with
  * `term`: the delimiter when loading input (bdsAddKeysD), or NUL when
  * reloading a bin's strings during output (bdsAddKeys), which also uses a
@@ -787,7 +807,7 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 				    a->node_count < a->cfg.node_limit &&
 				    a->vbins + a->sbins + a->fbins < bin_limit) {
 					if (burst(a, nd, slot, h.base, t, h.level) < 0) {
-						return -1;
+						return vbin_add_failed(nd, slot, v, &h, t);
 					}
 					a->trie_bytes += (uint64_t)(b - key);
 					continue;
@@ -795,7 +815,7 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 				if (h.level == a->cfg.max_level) {
 					bin *bn = make_sink_bin(a, h.base, limit, t, h.count);
 					if (bn == NULL) {
-						return -1;
+						return vbin_add_failed(nd, slot, v, &h, t);
 					}
 					nd->slot[slot] = bn;
 					a->trie_bytes += (uint64_t)(b - key);
@@ -806,21 +826,23 @@ static inline int insert_keys(arena *a, node *root, const uchar *b,
 				size_t grown = a->cfg.level_size[h.level + 1] + a->cfg.pad;
 				if (h.level >= a->cfg.spill_level && over_limit(a, grown)) {
 					if (reserve(a, grown) < 0) {
-						return -1;
+						return vbin_add_failed(nd, slot, v, &h, t);
 					}
 					if (over_limit(a, grown)) {
 						bin *bn = vbin_spill(a, &h, t);
 						if (bn == NULL) {
-							return -1;
+							return vbin_add_failed(nd, slot, v, &h, t);
 						}
 						nd->slot[slot] = bn;
 						a->trie_bytes += (uint64_t)(b - key);
 						continue;
 					}
 				}
-				if ((t = vbin_grow(a, &h, t)) == NULL) {
-					return -1;
+				uchar *grown_end = vbin_grow(a, &h, t);
+				if (grown_end == NULL) {
+					return vbin_add_failed(nd, slot, v, &h, t);
 				}
+				t = grown_end;
 			}
 			memcpy(t, &h, sizeof h);
 			nd->slot[slot] = t;
