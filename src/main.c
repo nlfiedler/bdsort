@@ -1,474 +1,281 @@
-//
-// Copyright 2009 David B. Ring. All rights reserved.
-// Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
-//
+/*
+ * Copyright 2009 David B. Ring. All rights reserved.
+ * Use of this source code is governed by a BSD-style
+ * license that can be found in the LICENSE file.
+ *
+ * Command line interface: sort lines of text files in byte order.
+ */
 
-#include <string.h>
-#include <stdlib.h>
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
-#include <math.h>
-#include <time.h>
-#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
-#include <sys/errno.h>
-#include <sys/stat.h>
+
 #include "bdsort.h"
 
-// names of expected input files
-static string dst[] = {
-	"set1_dictcalls",
-	"", // XXX: should this sentinel be removed at some point?
-	"ran7",
-	"gen15",
-	"rec",
-	"wpnd",
-	"art4",
-	"art2",
-	"art5",
-	""
-};
-static string ift[] = {
-	"dat",
-	"srt",
-	"rev"
-};
+static const char *program = "bdsort";
 
-static string INDIR;   // input directory
-static string OUTDIR;  // output directory
-static string DATANAM; // data set name
-static char SORTNAM[5]; // sort algorithm name
+static void usage(FILE *f) {
+	bds_options d;
+	bds_options_init(&d);
+	fprintf(f,
+	    "Usage: %s [OPTION]... [FILE]...\n"
+	    "Sort the lines of the FILEs (standard input if none, or for -) in byte\n"
+	    "order, like LC_ALL=C sort, using burst distribution sort.\n"
+	    "\n"
+	    "  -o, --output=FILE      write to FILE instead of standard output; FILE\n"
+	    "                         may be one of the inputs\n"
+	    "  -S, --memory=SIZE      approximate memory limit (default %zuM)\n"
+	    "  -k, --max-key=N        longest line accepted, in bytes (default %zu,\n"
+	    "                         at most 4095)\n"
+	    "  -T, --temp-dir=DIR     directory for temporary files (default $TMPDIR\n"
+	    "                         or /tmp)\n"
+	    "  -v, --verbose          print statistics and timings to standard error\n"
+	    "      --cache=SIZE       CPU cache size to tune for (default %zuK)\n"
+	    "      --block=SIZE       I/O block and bucket buffer size (default %zuK)\n"
+	    "      --buckets=N        most buckets to distribute into (default %d)\n"
+	    "      --burst-level=N    bin growth level at which bins burst while\n"
+	    "                         writing (default %d)\n"
+	    "  -h, --help             show this help\n"
+	    "  -V, --version          show the version\n"
+	    "\n"
+	    "SIZE may end in K, M, or G (powers of 1024).  Lines may contain any\n"
+	    "byte except NUL.  A missing newline at the end of a file is added.\n",
+	    program, d.memory_limit >> 20, d.max_key_length, d.cache_size >> 10,
+	    d.block_size >> 10, d.max_temp_files, d.burst_level);
+}
 
-int
-main(int argc, char *argv[]) {
-	int ntoks, set;
-	alist al[30];
-	alist *alp = al;
-	alist *va[3];
-	string t;
-	string tok[80];
-
-	setMaxFiles(FLIM = 256);
-
-	setArg(alp++, "lo", &MINMB, 0, 1, 0);
-	setArg(alp++, "hi", &MAXMB, 0, 16384, 0);
-	setArg(alp++, "sc", &NVALS, 0, 8, 0);
-	setArg(alp++, "ls", &LOGSER, 0, 1, 0);
-	setArg(alp++, "nr", &NREPS, 1, 1, 100);
-	setArg(alp++, "oi", &ORDERIN, 0, 0, 2);
-	setArg(alp++, "wf", &WRITEFILE, 0, 0, 1);
-	setArg(alp++, "cs", &CACHESIZE, 1 << 12, 1 << 20, 0);
-	setArg(alp++, "ns", &NCHARS, 1, HICHAR0 + 1, 0);
-	setArg(alp++, "lk", &PAD, 32, 512, 0);
-	setArg(alp++, "xs", &IOSIZE, 1 << 12, 1 << 19, 0);
-	setArg(alp++, "bl", &BULV, 0, 3, 0);
-	setArg(alp++, "m0", &MLIM, 0, 320000000, 0);
-	setArg(alp++, "ns0", &NSEGS0, 1, 8, 0);
-	setArg(alp++, "ns1", &NSEGS1, 1, 1, 0);
-
-	for (int nvar = 0, i = 1; i < argc; i++) {
-		say(argv[i]);
-		ntoks = 0;
-		tok[ntoks++] = strtok(argv[i], ",=");
-		while ((t = strtok(NULL, ",")) != NULL) {
-			tok[ntoks++] = t;
-		}
-		if (strcmp(tok[0], "id") == 0) {
-			INDIR = calloc(strlen(tok[1]) + 1, sizeof(char));
-			strcpy(INDIR, tok[1]);
-		} else if (strcmp(tok[0], "od") == 0) {
-			OUTDIR = calloc(strlen(tok[1]) + 1, sizeof(char));
-			strcpy(OUTDIR, tok[1]);
-		} else {
-			if ((va[nvar] = loadArg(tok, ntoks, al, alp)) == NULL) {
-			} else if (va[nvar]->n > 1) {
-				nvar++;
-			}
-		}
-	}
-
-	// validate user input
-	if (INDIR == NULL) {
-		printf("missing required id (input directory) option\n");
+static int parse_size(const char *arg, size_t *out) {
+	char *end;
+	errno = 0;
+	unsigned long long v = strtoull(arg, &end, 10);
+	if (errno != 0 || end == arg || arg[0] == '-') {
 		return -1;
 	}
-	if (OUTDIR == NULL) {
-		OUTDIR = calloc(strlen(INDIR) + 5, sizeof(char));
-		strcpy(OUTDIR, INDIR);
-		strcat(OUTDIR, ".out");
+	int shift = 0;
+	switch (*end) {
+	case 'k': case 'K': shift = 10; end++; break;
+	case 'm': case 'M': shift = 20; end++; break;
+	case 'g': case 'G': shift = 30; end++; break;
+	case 'b': case 'B': end++; break;
+	default: break;
 	}
-
-	// create output directory
-	int rv = mkdir(OUTDIR, S_IRWXU);
-	if (rv == -1 && errno != EEXIST) {
-		printf("failed to make %s: %d\n", OUTDIR, errno);
+	if (*end != '\0' || v > (SIZE_MAX >> shift)) {
 		return -1;
 	}
-
-	int lv = 0;
-	for (int sz = PAD; sz < IOSIZE; sz <<= 1) {
-		Z[lv++] = sz * sizeof(char);
-	}
-	MAXLV = lv;
-	Z[MAXLV] = IOSIZE;
-	PAD2 = PAD << 1;
-	SINKSIZE = IOSIZE + PAD;
-	HALFCACHE = CACHESIZE >> 1;
-	MAXCT = HALFCACHE / sizeof(string);
-	NODESIZE = NCHARS * sizeof(bnp);
-	GNUMBS = 0.0;
-	serset(SER = &SER0, MINMB, MAXMB, NVALS, LOGSER);
-
-	titles();
-
-	for (int i = 0; i < NVALS; i++) {
-		for (set = 0; dst[set][0] != 0; set++) {
-			//runSort(set,0,i); cr();
-			//runSort(set,1,i); cr();
-			runSort(set, 2, i);
-			cr();
-		}
-	}
-	cr();
-	isaye(FLIM, "FLIM");
-	cr();
-
-	free(INDIR);
-	free(OUTDIR);
+	*out = (size_t)(v << shift);
 	return 0;
 }
 
-/*
- * runSort runs the desired sorting algorithm
- */
-void
-runSort(int dsn, int snum, int fsz) {
-	resetTimers(MAXPHASES, MAXREPS);
-	switch(snum) {
-	case 0: strcpy(SORTNAM, "gnu"); break;
-	case 1: strcpy(SORTNAM, "bmsQ"); break;
-	case 2: strcpy(SORTNAM, "bdsQ"); break;
-	default: {
-		brp("?? sort");
-		return;
+static int parse_int(const char *arg, int *out) {
+	char *end;
+	errno = 0;
+	long v = strtol(arg, &end, 10);
+	if (errno != 0 || end == arg || *end != '\0' || v < 0 || v > INT_MAX) {
+		return -1;
 	}
-	}
-
-	int dsnLen = strlen(dst[dsn]);
-	int dataNamLen = dsnLen + 1 + strlen(ift[ORDERIN]);
-	DATANAM = calloc(dataNamLen + 1, sizeof(char));
-	strcpy(DATANAM, dst[dsn]);
-	strcat(DATANAM, ".");
-	strcat(DATANAM, ift[ORDERIN]);
-
-	int ifpLen = strlen(INDIR) + dataNamLen;
-	IFP = (string) calloc(ifpLen + 2, sizeof(char));
-	strcpy(IFP, INDIR);
-	strcat(IFP, "/");
-	strcat(IFP, DATANAM);
-
-	TFP = (string) calloc(strlen(OUTDIR) + dsnLen + 6, sizeof(char));
-	strcpy(TFP, OUTDIR);
-	strcat(TFP, "/");
-	strcat(TFP, dst[dsn]);
-	strcat(TFP, ".tmg");
-
-	OFP = (string) calloc(strlen(OUTDIR) + dsnLen + 10, sizeof(char));
-	strcpy(OFP, OUTDIR);
-	strcat(OFP, "/");
-	strcat(OFP, dst[dsn]);
-	strcat(OFP, SORTNAM);
-	strcat(OFP, ".std");
-
-	switch(snum) {
-	case 0: gnuDo(fsz); break;
-	case 1: bmsDo(fsz); break;
-	case 2: bdsDo(fsz); break;
-	default: {
-		brp("?? sort");
-		return;
-	}
-	}
-	outlist();
-
-	free(OFP);
-	free(TFP);
-	free(IFP);
-	free(DATANAM);
+	*out = (int)v;
+	return 0;
 }
 
-void
-titles(void) {
-	say("\ndset sort n nsegs . bl1 bl2 iosz tfl . nkeys nbytes tfbytes obytes alloc . ");
-	say("nT nN nP nB nS nF . add gro srt mer . rea tfw tfr wri . tot mbs");
-	cr();
-}
-
-void
-inlist(void) {
-	say(DATANAM);
-	say(SORTNAM);
-	isay(NREPS);
-	isay(NSEGS);
-	DOT;
-	isay(BULV);
-	isay(MAXLV);
-	isay(IOSIZE);
-	isay(TFLIM);
-	DOT;
-}
-
-void
-trielist(void) {
-	isay(MAXNODES);
-	isay(MAXNBINS);
-	isay(MAXVBINS);
-	isay(MAXSBINS);
-	isay(MAXSINKS);
-	isay(MAXFBINS);
-	DOT;
-}
-
-void
-outlist(void) {
-	int tm,iTime,xTime; double xMBS;
-
-	ullsay(NKEYS);
-	ullsay(NBYTES);
-	ullsay(TFBYTES);
-	ullsay(OBYTES);
-	isay(MAXMEM);
-	DOT;
-
-	trielist();
-	iTime = xTime = 0;
-	isay(tm = medMS(ADD));
-	iTime += tm;
-	isay(tm = medMS(GROW));
-	iTime += tm;
-	isay(tm = medMS(SORT));
-	iTime += tm;
-	isay(tm = medMS(MERGE));
-	iTime += tm;
-	DOT;
-
-	isay(tm = medMS(READ));
-	xTime += tm;
-	isay(tm = medMS(TFWRITE));
-	xTime += tm;
-	isay(tm = medMS(TFREAD));
-	xTime += tm;
-	isay(tm = medMS(WRITE));
-	xTime += tm;
-	DOT;
-
-	isay(tm = medMS(ALL));
-	xTime += iTime;
-	if (GNUMBS > 0.0) {
-		dsay(GNUMBS, 2);
-		GNUMBS = 0.0;
-	} else {
-		xMBS = NBYTES;
-		xMBS /= xTime;
-		xMBS /= 1000;
-		dsay(xMBS, 2);
-	}
-	if (MEM) {
-		isaye(MEM, "\nMEM leak");
-	}
-	if (NODES) {
-		isaye(NODES, "\nNODE leak");
-	}
-	if (NBINS) {
-		isaye(NBINS, "\nNBIN leak");
-	}
-	if (VBINS) {
-		isaye(VBINS, "\nVBIN leak");
-	}
-	if (SBINS) {
-		isaye(SBINS, "\nSBIN leak");
-	}
-	if (SINKS) {
-		isaye(SINKS, "\nSINK leak");
-	}
-	if (FBINS) {
-		isaye(FBINS, "\nFBIN leak");
-	}
-	if (OBYTES < NBYTES) {
-		ullsaye(NBYTES - OBYTES, "\nNBYTES-OBYTES");
-	}
-	if (OBYTES > NBYTES) {
-		ullsaye(OBYTES - NBYTES, "\nOBYTES-NBYTES");
-	}
-}
-
-void
-serset(series *ser, int minMB, int maxMB, int nvals, int logser) {
-	ser->min = minMB;
-	ser->max = maxMB;
-	ser->ls = logser;
-	ser->nv = nvals;
-}
-
-ULL
-serval(series *ser, int i) {
-	ULL min, max, inc, val;
-	double dval, dinc;
-	int nv;
-
-	min = ser->min;
-	min <<= 20;
-	max = ser->max;
-	max <<= 20;
-	nv = ser->nv - 1;
-	if (nv == 0) {
-		return min;
-	}
-	if (i == nv) {
-		return max;
-	}
-	if (ser->ls) {
-		dval = log2((double)min);
-		dinc = (log2((double)max) - dval) / (double)nv;
-		val = exp2(dval + dinc * i);
-	} else {
-		inc = (max - min) / (ULL)nv;
-		val = min + inc * (ULL)i;
-	}
-	return val;
-}
-
-void
-setArg(alist *al, string s, int *p, int lo, int def, int hi) {
-	al->s = s;
-	al->p = p;
-	al->n = 1;
-	*p = al->v[0] = def;
-	al->lo = lo;
-	al->hi = hi;
-}
-
-/*
- * loadArg checks the option value against the allowed range (making
- * the assumption that it is an integer value) and constrains it as
- * needed, updating the value and pointer in the alist struct.
- */
-alist
-*loadArg(string *tok, int n, alist *al, alist *last) {
-	int k, j;
-
-	while (strcmp(al->s, tok[0])) {
-		if (++al == last) {
-			return NULL;
+/* Allow enough open files for the temporary bucket files. */
+static void raise_file_limit(void) {
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+		rlim_t want = 4096;
+		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) {
+			want = rl.rlim_max;
 		}
-	}
-	al->n = n - 1;
-	for (int i = 1; i < n; i++) {
-		sscanf(tok[i], "%d", &j);
-		k = (int)j;
-		if (k < al->lo) {
-			k = al->lo;
-			sayln("value too low; using minimum.");
-		} else if (al->hi > 0 && k > al->hi) {
-			k = al->hi;
-			sayln("value too high; using maximum.");
+		if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= want) {
+			return;
 		}
-		al->v[i - 1] = k;
+		rl.rlim_cur = want;
+		setrlimit(RLIMIT_NOFILE, &rl);
 	}
-	*(al->p) = al->v[0];
-	return al;
 }
 
-void
-resetTimers(int nt,int nreps) {
-	for (int i = 0; i < nt; i++) {
-		for (int j = 0; j < nreps; j++) {
-			TMR.tm[i][j] = 0;
-		}
+static void print_stats(const bds_stats *st) {
+	double mb = (double)st->bytes_in / (1 << 20);
+	fprintf(stderr,
+	    "keys            %llu\n"
+	    "bytes in        %llu\n"
+	    "bytes out       %llu\n"
+	    "temp bytes      %llu\n"
+	    "peak memory     %zu\n"
+	    "block size      %zu\n"
+	    "bucket limit    %d\n"
+	    "nodes           %zu (limit %zu)\n"
+	    "vbins           %zu\n"
+	    "sink bins       %zu\n"
+	    "sinks           %zu\n"
+	    "file bins       %zu\n"
+	    "time read       %.3f s\n"
+	    "time insert     %.3f s\n"
+	    "time sort       %.3f s\n"
+	    "time write      %.3f s\n"
+	    "time temp write %.3f s\n"
+	    "time temp read  %.3f s\n"
+	    "time total      %.3f s\n"
+	    "throughput      %.1f MiB/s\n",
+	    (unsigned long long)st->keys, (unsigned long long)st->bytes_in,
+	    (unsigned long long)st->bytes_out, (unsigned long long)st->temp_bytes,
+	    st->peak_memory, st->block_size, st->temp_file_limit, st->max_nodes,
+	    st->node_limit, st->max_vbins, st->max_sbins, st->max_sinks,
+	    st->max_fbins, st->read_time, st->insert_time, st->sort_time,
+	    st->write_time, st->temp_write_time, st->temp_read_time,
+	    st->total_time, st->total_time > 0 ? mb / st->total_time : 0.0);
+	if (st->leaked_memory != 0) {
+		fprintf(stderr, "LEAKED MEMORY   %zu\n", st->leaked_memory);
 	}
-	TMR.cl = TMR.ph = TMR.rep = 0;
 }
 
-void
-sortTimer(int ph) {
-	int l;
-	double lt,rt;
+enum { OPT_CACHE = 256, OPT_BLOCK, OPT_BUCKETS, OPT_BURST };
 
-	for (int rep = 1; rep < TMR.rep; rep++) {
-		rt = TMR.tm[ph][rep];
-		for (l = rep; l > 0; l--) {
-			lt = TMR.tm[ph][l - 1];
-			if (rt < lt) {
-				TMR.tm[ph][l] = lt;
+int main(int argc, char *argv[]) {
+	static const struct option longopts[] = {
+		{"output", required_argument, NULL, 'o'},
+		{"memory", required_argument, NULL, 'S'},
+		{"max-key", required_argument, NULL, 'k'},
+		{"temp-dir", required_argument, NULL, 'T'},
+		{"verbose", no_argument, NULL, 'v'},
+		{"cache", required_argument, NULL, OPT_CACHE},
+		{"block", required_argument, NULL, OPT_BLOCK},
+		{"buckets", required_argument, NULL, OPT_BUCKETS},
+		{"burst-level", required_argument, NULL, OPT_BURST},
+		{"help", no_argument, NULL, 'h'},
+		{"version", no_argument, NULL, 'V'},
+		{NULL, 0, NULL, 0},
+	};
+	bds_options opt;
+	const char *output = NULL;
+	int verbose = 0;
+	int ch;
+
+	bds_options_init(&opt);
+	while ((ch = getopt_long(argc, argv, "o:S:k:T:vhV", longopts, NULL)) != -1) {
+		size_t size;
+		int n;
+		switch (ch) {
+		case 'o':
+			output = optarg;
+			break;
+		case 'S':
+			if (parse_size(optarg, &opt.memory_limit) < 0) {
+				fprintf(stderr, "%s: invalid memory size: %s\n", program, optarg);
+				return 2;
+			}
+			break;
+		case 'k':
+			if (parse_size(optarg, &size) < 0) {
+				fprintf(stderr, "%s: invalid key length: %s\n", program, optarg);
+				return 2;
+			}
+			opt.max_key_length = size;
+			break;
+		case 'T':
+			opt.temp_dir = optarg;
+			break;
+		case 'v':
+			verbose = 1;
+			break;
+		case OPT_CACHE:
+			if (parse_size(optarg, &opt.cache_size) < 0) {
+				fprintf(stderr, "%s: invalid cache size: %s\n", program, optarg);
+				return 2;
+			}
+			break;
+		case OPT_BLOCK:
+			if (parse_size(optarg, &opt.block_size) < 0) {
+				fprintf(stderr, "%s: invalid block size: %s\n", program, optarg);
+				return 2;
+			}
+			break;
+		case OPT_BUCKETS:
+		case OPT_BURST:
+			if (parse_int(optarg, &n) < 0) {
+				fprintf(stderr, "%s: invalid number: %s\n", program, optarg);
+				return 2;
+			}
+			if (ch == OPT_BUCKETS) {
+				opt.max_temp_files = n;
 			} else {
+				opt.burst_level = n;
+			}
+			break;
+		case 'h':
+			usage(stdout);
+			return 0;
+		case 'V':
+			printf("%s %s\n", program, BDSORT_VERSION);
+			return 0;
+		default:
+			usage(stderr);
+			return 2;
+		}
+	}
+
+	raise_file_limit();
+	char err[256];
+	bds_sorter *sorter = bds_new(&opt, err, sizeof err);
+	if (sorter == NULL) {
+		fprintf(stderr, "%s: %s\n", program, err);
+		return 2;
+	}
+
+	int status = 0;
+	int ninputs = argc - optind;
+	for (int i = 0; i < (ninputs > 0 ? ninputs : 1) && status == 0; i++) {
+		const char *name = ninputs > 0 ? argv[optind + i] : "-";
+		FILE *in = stdin;
+		if (strcmp(name, "-") != 0) {
+			in = fopen(name, "rb");
+			if (in == NULL) {
+				fprintf(stderr, "%s: %s: %s\n", program, name, strerror(errno));
+				status = 2;
 				break;
 			}
 		}
-		TMR.tm[ph][l] = rt;
+		if (bds_add(sorter, in) < 0) {
+			fprintf(stderr, "%s: %s: %s\n", program, name, bds_error(sorter));
+			status = 2;
+		}
+		if (in != stdin) {
+			fclose(in);
+		}
 	}
+
+	/* Open the output only now, so that it may also be an input. */
+	if (status == 0) {
+		FILE *out = stdout;
+		if (output != NULL) {
+			out = fopen(output, "wb");
+			if (out == NULL) {
+				fprintf(stderr, "%s: %s: %s\n", program, output, strerror(errno));
+				status = 2;
+			}
+		}
+		if (status == 0) {
+			if (bds_write(sorter, out) < 0) {
+				fprintf(stderr, "%s: %s\n", program, bds_error(sorter));
+				status = 2;
+			}
+			if (out != stdout && fclose(out) != 0 && status == 0) {
+				fprintf(stderr, "%s: %s: %s\n", program, output, strerror(errno));
+				status = 2;
+			}
+		}
+	}
+
+	if (verbose) {
+		bds_stats st;
+		bds_get_stats(sorter, &st);
+		print_stats(&st);
+	}
+	bds_free(sorter);
+	return status;
 }
-
-double
-medMS(int ph) {
-	int n = TMR.rep;
-	if (n > 2) {
-		sortTimer(ph);
-	}
-	int m = n / 2;
-	double dv = TMR.tm[ph][m];
-	if (n % 2 == 0) {
-		dv += TMR.tm[ph][m + 1];
-		dv /= 2;
-	}
-	return MSEC(dv);
-}
-
-int
-setMaxFiles(long nfiles) {
-	struct rlimit lim;
-	int flim, rv;
-
-	if (nfiles < getdtablesize()) {
-		return(0);
-	}
-	getrlimit(RLIMIT_NOFILE, &lim);
-	lim.rlim_cur = (rlim_t)nfiles;
-	rv = setrlimit(RLIMIT_NOFILE, &lim);
-	flim = getdtablesize();
-	if (flim != nfiles) {
-		isaye(nfiles, "nfiles requested");
-		isaye(flim, "nfiles set");
-		isaye(rv, "setrlimit rv");
-		isaye(errno, "errno");
-		br();
-	}
-	return(rv ? errno : 0);
-}
-
-/*
-void sayLimits(void) {
-   struct rlimit lim;
-
-   getrlimit(RLIMIT_CPU,&lim);
-   isaye(lim.rlim_cur,"\ncur CPU"); isaye(lim.rlim_max,"max CPU");
-
-   getrlimit(RLIMIT_CORE,&lim);
-   isaye(lim.rlim_cur,"\ncur CORE"); isaye(lim.rlim_max,"max CORE");
-   getrlimit(RLIMIT_FSIZE,&lim);
-   isaye(lim.rlim_cur,"\ncur FSIZE"); isaye(lim.rlim_max,"max FSIZE");
-   getrlimit(RLIMIT_MEMLOCK,&lim);
-   isaye(lim.rlim_cur,"\ncur MEMLOCK"); isaye(lim.rlim_max,"max MEMLOCK");
-   getrlimit(RLIMIT_RSS,&lim);
-   isaye(lim.rlim_cur,"\ncur RSS"); isaye(lim.rlim_max,"max RSS");
-
-   getrlimit(RLIMIT_DATA,&lim);
-   isaye(lim.rlim_cur,"\ncur DATA"); isaye(lim.rlim_max,"max DATA");
-   getrlimit(RLIMIT_STACK,&lim);
-   isaye(lim.rlim_cur,"\ncur STACK"); isaye(lim.rlim_max,"max STACK");
-
-   getrlimit(RLIMIT_NOFILE,&lim);
-   isaye(lim.rlim_cur,"\ncur NOFILE"); isaye(lim.rlim_max,"max NOFILE");
-   getrlimit(RLIMIT_NPROC,&lim);
-   isaye(lim.rlim_cur,"\ncur NPROC"); isaye(lim.rlim_max,"max NPROC"); br();
-}
-*/
