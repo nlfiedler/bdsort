@@ -1,0 +1,19 @@
+{
+	"name": "bdsort",
+	"build": {
+		"dockerfile": "Dockerfile"
+	},
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"ms-vscode.cpptools",
+				"ms-vscode.makefile-tools"
+			]
+		}
+	},
+	// Build in a separate directory so a host build in build/ is left alone.
+	"containerEnv": {
+		"BUILD": "build/linux"
+	},
+	"postCreateCommand": "make test"
+}
