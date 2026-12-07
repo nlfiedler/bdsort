@@ -1,0 +1,3 @@
+# Keep LF line endings in every checkout, Windows included: sh scripts
+# break on CRLF, and MSVC and Git Bash handle LF fine.
+* text=auto eol=lf
