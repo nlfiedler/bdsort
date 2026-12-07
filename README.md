@@ -69,7 +69,7 @@ standard output.
 | `-o`, `--output=FILE` | Write to `FILE` instead of standard output. `FILE` may also be an input. |
 | `-S`, `--memory=SIZE` | Approximate memory limit (default 1G). |
 | `-k`, `--max-key=N` | Longest line accepted, in bytes, not counting the newline (default 511, at most 4095). |
-| `-T`, `--temp-dir=DIR` | Directory for temporary files (default `$TMPDIR` or `/tmp`). |
+| `-T`, `--temp-dir=DIR` | Directory for temporary files (default `$TMPDIR` or `/tmp`; `%TEMP%` on Windows). |
 | `-j`, `--threads=N` | Threads for sorting and writing (default: the number of processors, up to 8). |
 | `-v`, `--verbose` | Print statistics and per-phase timings to standard error. |
 | `--cache=SIZE` | CPU cache size to tune for (default 1M). |
@@ -105,9 +105,11 @@ Things to know:
 
 ## Requirements
 
-- A C11 compiler (GCC or Clang) and `make`.
-- A POSIX system. macOS and Linux are tested.
-- For the tests: `sh`, `sort`, and `cmp`. For the benchmark: `bash` and `awk`.
+- macOS or Linux: a C11 compiler (GCC or Clang) and `make`.
+- Windows: Visual Studio 2022 or its Build Tools (MSVC 17.5 or later, for C11 atomics),
+  which include CMake.
+- For the tests: `sh`, `sort`, and `cmp`; on Windows, Git for Windows provides them. For the
+  benchmark: `bash` and `awk`.
 
 ## Building and testing
 
@@ -121,6 +123,48 @@ make clean
 ```
 
 To use a different compiler or build directory: `make CC=gcc BUILD=build/gcc test`.
+
+### Windows
+
+The Makefile is for macOS and Linux; on Windows, build with CMake and Microsoft's C
+compiler (MSVC). You need:
+
+- [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) (any edition) or the
+  free Build Tools for Visual Studio 2022, with the **Desktop development with C++**
+  workload. It includes CMake. Version 17.5 or later is needed for C11 atomics.
+- [Git for Windows](https://git-scm.com/download/win), whose `sh`, `sort`, `cmp`, and
+  `mktemp` run the command line tests.
+
+The commands work from PowerShell, cmd, or Git Bash, without a developer command prompt:
+CMake finds Visual Studio itself. If `cmake` is not on your `PATH`, use the "Developer
+PowerShell for VS 2022" from the Start menu, which adds it.
+
+```sh
+cmake -B build/msvc                                         # configure, once
+cmake --build build/msvc --config Release                   # build/msvc/bin/Release/bdsort.exe
+ctest --test-dir build/msvc -C Release --output-on-failure  # unit and command line tests
+```
+
+`ctest` runs the command line tests only if CMake found Git's `sh` when configuring; it
+looks next to `git.exe`, and says "sh not found" otherwise. If you install Git afterwards,
+run `cmake -B build/msvc` again.
+
+To build and test with AddressSanitizer, use a separate directory and the `Debug`
+configuration:
+
+```sh
+cmake -B build/msvc-asan -DBDSORT_SANITIZE=ON
+cmake --build build/msvc-asan --config Debug
+ctest --test-dir build/msvc-asan -C Debug --output-on-failure
+```
+
+Windows has no ThreadSanitizer, so check for data races on macOS or Linux (`make tsan`).
+
+On Windows, `bdsort` puts temporary files in `%TEMP%` unless `-T` says otherwise. It reads
+and writes in binary mode, so line endings pass through unchanged, as on other systems:
+input with `\r\n` endings keeps them, and the output never gains a `\r`.
+
+### Tests
 
 The tests are in two parts:
 
@@ -231,7 +275,9 @@ if (s == NULL || bds_add(s, stdin) < 0 || bds_write(s, stdout) < 0) {
 bds_free(s);
 ```
 
-See `src/bdsort.h` for the options and the statistics available from `bds_get_stats`.
+See `src/bdsort.h` for the options and the statistics available from `bds_get_stats`. On
+Windows, give the sorter streams in binary mode (`"rb"`/`"wb"`, or `_setmode` for `stdin` and
+`stdout`), or the C runtime will translate line endings.
 
 ## History
 

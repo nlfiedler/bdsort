@@ -849,7 +849,11 @@ TEST(write_error) {
 		bds_sorter *s = bds_new(&opt, NULL, 0);
 		CHECK(s != NULL);
 		CHECK(bds_add_buffer(s, b.data, b.len) == 0);
+#ifdef _WIN32
+		FILE *ro = fopen("NUL", "r");
+#else
 		FILE *ro = fopen("/dev/null", "r");
+#endif
 		CHECK(ro != NULL);
 		CHECK(bds_write(s, ro) < 0);
 		CHECK(strstr(bds_error(s), "writing output") != NULL);

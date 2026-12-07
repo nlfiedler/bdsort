@@ -39,6 +39,16 @@ tar --no-xattrs --exclude=./build --exclude=./.git -cf - . | docker [--context y
 
 GCC's UBSan and LeakSanitizer catch things Apple's toolchain does not.
 
+### Windows
+
+`CMakeLists.txt` builds with MSVC (`/W4 /WX`, C11 atomics); the Makefile stays the POSIX build. Keep MSVC warning-free too. CMake's Visual Studio generator works from Git Bash without a developer prompt:
+
+```sh
+cmake -B build/msvc && cmake --build build/msvc --config Release
+ctest --test-dir build/msvc -C Release --output-on-failure    # runs cli_test.sh with Git's sh
+cmake -B build/msvc-asan -DBDSORT_SANITIZE=ON && cmake --build build/msvc-asan --config Debug   # ASan only; no TSan on Windows
+```
+
 ## Architecture
 
 - `src/bdsort.h` — public API: `bds_options`, `bds_stats`, `bds_new` / `bds_add` / `bds_add_buffer` / `bds_write` / `bds_free`. Each `bds_add*` call is one complete input (a missing final delimiter is supplied). `bds_write` may be called once.
@@ -49,7 +59,8 @@ GCC's UBSan and LeakSanitizer catch things Apple's toolchain does not.
   - Section "Parallel input" (`par_add`): the calling thread cuts input into numbered `chunk`s ending at a delimiter; `loader_main` threads validate and insert them into one trie per loader arena. Errors are kept for the lowest chunk number, and line numbers are rebuilt from per-chunk key counts (`load_error`), so messages match one thread exactly. Loaders always count chunks before the error.
   - Section "Parallel output" (`parallel_write`): `collect` walks all loader tries in lockstep and produces items in output order: node nulls, a single leaf, or `ITEM_MULTI` (several arenas' leaves, plus everything `flatten`ed from nodes where the tries differ, as `source`s with relative paths). Leaves are detached from their arenas' accounts; loader nodes are freed, so workers never see another arena's nodes. Consecutive items form tasks of ≥ 1 block. Workers (own arena, `ibuf` as scratch) `adopt` leaves into a holding node and run the ordinary `emit`; multi items are rebuilt into one sub-trie (`write_multi`) or, if a few small vbins, sorted together. Output goes into `oblock`s queued per task; the calling thread writes tasks in order.
 - `src/mkqsort.c` — Bentley–Sedgewick multikey quicksort over NUL-terminated strings, unsigned byte order.
-- `src/main.c` — getopt_long CLI; opens the output only after all input is loaded so `-o` may name an input.
+- `src/platform.h` — every OS service the code uses beyond standard C (threads, mutexes, condition variables, monotonic clock, CPU count, temporary files, open-file limit, binary stdio). `platform_posix.c` implements it with pthreads and file descriptors, `platform_win32.c` with SRW locks, `_beginthreadex`, and Win32 handles (`FILE_FLAG_DELETE_ON_CLOSE`, no C runtime descriptor cap). `bds.c` and `main.c` call only these; don't add direct POSIX or Win32 calls there.
+- `src/main.c` — getopt_long CLI (`src/getopt_long.c` stands in on Windows: no argument permutation, like BSD); opens the output only after all input is loaded so `-o` may name an input. Sets stdin/stdout to binary mode, or Windows would translate newlines.
 - `bench/gendata.c` — synthetic data sets (random, genome, words, unique, url, records); `bench/bench.sh` compares with `sort` and verifies identical output.
 
 Key invariants in `bds.c` that span several functions:

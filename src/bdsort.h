@@ -34,7 +34,8 @@ typedef struct bds_options {
 	/* Upper bound on the number of buckets the input is distributed into
 	 * (and so on the temporary files open at once). */
 	int max_temp_files;
-	/* Directory for temporary files; NULL means $TMPDIR or /tmp. */
+	/* Directory for temporary files; NULL means $TMPDIR, or else /tmp
+	 * (on Windows, the system's temporary directory). */
 	const char *temp_dir;
 	/* Byte that ends each key; '\n' by default.  Must not be 0. */
 	int delimiter;
@@ -88,6 +89,8 @@ bds_sorter *bds_new(const bds_options *opt, char *err, size_t errlen);
  * Read keys from `in` until end of file.  May be called several times to
  * sort the contents of several inputs together.  A final key without a
  * delimiter is accepted.  Returns 0, or -1 on error (see bds_error).
+ * On Windows, open streams in binary mode ("rb", "wb", or _setmode), here
+ * and for bds_write, or line endings will be translated.
  */
 int bds_add(bds_sorter *s, FILE *in);
 

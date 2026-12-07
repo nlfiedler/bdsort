@@ -21,6 +21,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 static uint64_t rng_state;
 
 static uint64_t rng(void) {
@@ -253,6 +258,9 @@ int main(int argc, char *argv[]) {
 		return 2;
 	}
 	rng_state = seed;
+#ifdef _WIN32
+	_setmode(_fileno(stdout), _O_BINARY); /* "\n", not "\r\n" */
+#endif
 	if (gen == gen_words) {
 		vocab_init(&words_vocab, 200000);
 	} else if (gen == gen_url) {

@@ -9,11 +9,19 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
-#include <getopt.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include "getopt_long.h"
+/* Part of a printf format, hence %%. */
+#define TEMP_DIR_DEFAULT "$TMPDIR\n                         or %%TEMP%%"
+#else
+#include <getopt.h>
+#define TEMP_DIR_DEFAULT "$TMPDIR\n                         or /tmp"
+#endif
 
 #include "bdsort.h"
 #include "platform.h"
@@ -39,8 +47,8 @@ static void usage(FILE *f) {
 	    "  -S, --memory=SIZE      approximate memory limit (default %zuM)\n"
 	    "  -k, --max-key=N        longest line accepted, in bytes (default %zu,\n"
 	    "                         at most 4095)\n"
-	    "  -T, --temp-dir=DIR     directory for temporary files (default $TMPDIR\n"
-	    "                         or /tmp)\n"
+	    "  -T, --temp-dir=DIR     directory for temporary files (default "
+	    TEMP_DIR_DEFAULT ")\n"
 	    "  -j, --threads=N        threads for loading, sorting, and writing\n"
 	    "                         (default %d: one per processor, up to 8)\n"
 	    "  -v, --verbose          print statistics and timings to standard error\n"
