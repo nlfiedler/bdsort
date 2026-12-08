@@ -314,6 +314,10 @@ structures, and its tuning heuristics are unchanged. The rewrite:
   - Global variables were defined in a header, which newer compilers reject at link time.
 - Removed the burst-merge sort and the `sort` wrapper.
 
+## Related Work
+
+* [Cache-efficient string sorting using copying](https://dl.acm.org/doi/10.1145/1187436.1187439) of which David Ring is a co-author.
+
 ## License
 
 BSD-style. See [LICENSE](LICENSE).
